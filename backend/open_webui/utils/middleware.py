@@ -50,7 +50,7 @@ from open_webui.models.access_grants import AccessGrants
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import Chats
 from open_webui.models.config import Config
-from open_webui.models.folders import Folders
+from open_webui.models.folders import FolderModel, Folders
 from open_webui.models.models import Models
 from open_webui.models.users import UserModel, Users
 from open_webui.retrieval.utils import filter_source_metadata, get_app_reranking_function, get_sources_from_items
@@ -2127,6 +2127,22 @@ async def get_resolved_image_parts(parts: list, user: Optional[UserModel]) -> li
     return resolved_parts
 
 
+async def get_folder_system_prompt(folder: FolderModel, user: UserModel) -> str:
+    """Folder prompts stack down the tree, outermost first. A parent the user cannot read ends the chain."""
+    prompts = []
+    seen_ids = set()
+    while folder and folder.id not in seen_ids:
+        seen_ids.add(folder.id)
+        prompt = (folder.data or {}).get('system_prompt')
+        if isinstance(prompt, str) and prompt.strip():
+            prompts.append(prompt)
+        parent = await Folders.get_folder_by_id(folder.parent_id) if folder.parent_id else None
+        if parent and user.role != 'admin' and not await has_folder_access(user.id, parent, 'read', db=None):
+            parent = None
+        folder = parent
+    return '\n'.join(reversed(prompts))
+
+
 async def apply_message_user_access(messages: list[dict], user: UserModel) -> None:
     """Strip user_id, resolve other users' images with their access and drop their files."""
     other_messages = []
@@ -2611,9 +2627,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if folder and user.role != 'admin' and not await has_folder_access(user.id, folder, 'read', db=None):
             folder = None
 
+        if folder:
+            system_prompt = await get_folder_system_prompt(folder, user)
+            if system_prompt:
+                form_data = await apply_system_prompt_to_body(system_prompt, form_data, metadata, user)
+
         if folder and folder.data:
-            if 'system_prompt' in folder.data:
-                form_data = await apply_system_prompt_to_body(folder.data['system_prompt'], form_data, metadata, user)
             if 'files' in folder.data:
                 if metadata.get('params', {}).get('function_calling') == 'legacy':
                     form_data['files'] = [
