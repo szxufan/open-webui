@@ -94,8 +94,8 @@ async function downloadPackages() {
 		return;
 	}
 
-	const packageJson = JSON.parse(await readFile('package.json'));
-	const pyodideVersion = packageJson.dependencies.pyodide.replace('^', '');
+	const packageJson = JSON.parse(await readFile('node_modules/pyodide/package.json'));
+	const pyodideVersion = packageJson.version;
 
 	try {
 		const pyodidePackageJson = JSON.parse(await readFile('static/pyodide/package.json'));
@@ -253,6 +253,34 @@ async function verifyBundledWheels() {
 	console.log('All listed packages are bundled');
 }
 
+async function isPyodideBundleComplete() {
+	try {
+		const runtimePackage = JSON.parse(await readFile('node_modules/pyodide/package.json', 'utf-8'));
+		const bundledPackage = JSON.parse(await readFile('static/pyodide/package.json', 'utf-8'));
+
+		if (runtimePackage.version !== bundledPackage.version) {
+			console.log(
+				`Pyodide version mismatch (bundled: ${bundledPackage.version}, installed: ${runtimePackage.version})`
+			);
+			return false;
+		}
+
+		const coreFiles = [
+			'pyodide.js',
+			'pyodide.mjs',
+			'pyodide.asm.mjs',
+			'pyodide.asm.wasm',
+			'python_stdlib.zip'
+		];
+		await Promise.all(coreFiles.map((file) => access(`static/pyodide/${file}`)));
+		await verifyBundledWheels();
+		return true;
+	} catch (err) {
+		console.log('Pyodide bundle not found or incomplete, proceeding with download.', err);
+		return false;
+	}
+}
+
 initNetworkProxyFromEnv();
 if (process.env.USE_SLIM === 'true') {
 	// Rebuild generated assets so a previous full build cannot leave bundled wheels behind.
@@ -270,6 +298,8 @@ if (process.env.USE_SLIM === 'true') {
 		).href;
 	}
 	await writeFile(lockPath, JSON.stringify(lockData, null, 2));
+} else if (await isPyodideBundleComplete()) {
+	console.log('Pyodide bundle is complete, skipping downloads');
 } else {
 	if (!(await downloadPackages())) {
 		throw new Error('Pyodide packages could not be downloaded, see the errors logged above');
