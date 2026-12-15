@@ -17,6 +17,7 @@
 	import Knobs from '$lib/components/icons/Knobs.svelte';
 	import { localizeModelControls, resolveLocalizedModelName } from '$lib/utils/localizedContent';
 	import { getChatContext } from '$lib/components/chat/context';
+	import type { MemoryPolicyOverride, ResolvedMemoryPolicy } from '$lib/utils/memory';
 
 	const { models } = getChatContext();
 
@@ -25,6 +26,13 @@
 	export let chatFiles: any[] = [];
 	export let params: Record<string, any> = {};
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
+	export let memoryPolicy: ResolvedMemoryPolicy | null = null;
+	export let memoryOverrides: MemoryPolicyOverride = {};
+	export let memoryChatId: string | null = null;
+	export let memoryDisabled = false;
+	export let onMemoryPolicyChange: (
+		overrides: MemoryPolicyOverride
+	) => void | Promise<void> = () => {};
 	let controlsOpen = false;
 	$: controlsAllowed = $user?.role === 'admin' || ($user?.permissions?.chat?.controls ?? true);
 	let saving = false;
@@ -124,7 +132,7 @@
 	{/each}
 {/snippet}
 
-{#if controlsAllowed || available.length > 0}
+{#if controlsAllowed || available.length > 0 || memoryPolicy}
 	<Dropdown
 		align="end"
 		visualViewportAware
@@ -199,7 +207,7 @@
 							{/if}
 						{/each}
 					{/each}
-					{#if controlsAllowed}
+					{#if controlsAllowed || memoryPolicy}
 						{#if available.length}<hr class="border-base-200/30 dark:border-base-700/25" />{/if}
 						<button
 							type="button"
@@ -210,7 +218,7 @@
 							<Tooltip
 								as="span"
 								content={$i18n.t(
-									'Configure chat files, valves, system prompt, and advanced parameters.'
+									'Configure chat files, valves, system prompt, memory, and advanced parameters.'
 								)}
 								allowHTML={false}
 							>
@@ -227,7 +235,17 @@
 						</button>
 						{#if controlsOpen}
 							<div class="px-1.5 pb-1">
-								<Controls embed={true} bind:chatFiles bind:params {onParamChange} />
+								<Controls
+									embed={true}
+									bind:chatFiles
+									bind:params
+									{onParamChange}
+									{memoryPolicy}
+									{memoryOverrides}
+									{memoryChatId}
+									{memoryDisabled}
+									{onMemoryPolicyChange}
+								/>
 							</div>
 						{/if}
 					{/if}

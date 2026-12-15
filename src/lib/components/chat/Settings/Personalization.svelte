@@ -17,11 +17,13 @@
 	import { toast } from 'svelte-sonner';
 	import UserSettingRow from './UserSettingRow.svelte';
 	import UserSettingSection from './UserSettingSection.svelte';
+	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
 	import EllipsisHorizontal from '$lib/components/icons/EllipsisHorizontal.svelte';
 	import Plus from '$lib/components/icons/Plus.svelte';
 	import Search from '$lib/components/icons/Search.svelte';
 	import Trash from '$lib/components/icons/Trash.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
+	import { memoryDefaults, type MemoryDefaults } from '$lib/utils/memory';
 
 	const dispatch = createEventDispatcher();
 
@@ -30,7 +32,8 @@
 	export let saveSettings: (settings: any) => void | Promise<void>;
 
 	// Addons
-	let enableMemory = false;
+	// The defaults new chats start from; each chat keeps its own overrides.
+	let memoryPolicy: MemoryDefaults = { account: false, chat: true, write_target: 'chat' };
 	let memories: Memory[] = [];
 	let loadingMemories = true;
 
@@ -48,6 +51,7 @@
 		type?: string;
 		path?: string;
 		folder_id?: string | null;
+		chat_id?: string | null;
 		updated_at?: number;
 	};
 	$: folderNames = new Map(
@@ -102,8 +106,26 @@
 		(a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)
 	);
 
+	const saveMemoryPolicy = async () => {
+		await saveSettings({
+			memory_policy: {
+				account: memoryPolicy.account,
+				chat: memoryPolicy.chat,
+				write_target: memoryPolicy.write_target
+			}
+		});
+	};
+
+	// The select works in plain strings; the policy keeps the narrower target type.
+	let writeTarget = 'chat';
+	$: writeTarget = memoryPolicy.write_target;
+	const saveWriteTarget = () => {
+		memoryPolicy = { ...memoryPolicy, write_target: writeTarget as MemoryDefaults['write_target'] };
+		void saveMemoryPolicy();
+	};
+
 	onMount(async () => {
-		enableMemory = $settings?.memory ?? $config?.features?.enable_memories ?? false;
+		memoryPolicy = memoryDefaults($settings);
 		await loadMemories();
 	});
 </script>
@@ -122,28 +144,53 @@
 		>
 			<UserSettingRow
 				let:labelId
-				description={$i18n
-					.t('settings.personal.personalization.memory.description')
-					.replace(
-						$i18n.t('settings.personal.personalization.manageMemories.label'),
-						$i18n.t('Add Memory')
-					)}
+				description={$i18n.t('settings.personal.personalization.memory.account.description')}
 			>
 				<div slot="label" class="flex items-center gap-2">
-					{$i18n.t('settings.personal.personalization.memory.label')}
+					{$i18n.t('settings.personal.personalization.memory.account.label')}
 					<ExperimentalBadge />
 				</div>
 
 				<Switch
 					ariaLabelledbyId={labelId}
-					bind:state={enableMemory}
-					on:change={async () => {
-						saveSettings({ memory: enableMemory });
-					}}
+					bind:state={memoryPolicy.account}
+					on:change={saveMemoryPolicy}
 				/>
 			</UserSettingRow>
 
-			{#if enableMemory}
+			<UserSettingRow
+				let:labelId
+				label={$i18n.t('settings.personal.personalization.memory.chat.label')}
+				description={$i18n.t('settings.personal.personalization.memory.chat.description')}
+			>
+				<Switch
+					ariaLabelledbyId={labelId}
+					bind:state={memoryPolicy.chat}
+					on:change={saveMemoryPolicy}
+				/>
+			</UserSettingRow>
+
+			<UserSettingRow
+				let:labelId
+				label={$i18n.t('settings.personal.personalization.memory.writeTarget.label')}
+				description={$i18n.t('settings.personal.personalization.memory.writeTarget.description')}
+			>
+				<SettingsSelect
+					id={`${labelId}-control`}
+					aria-labelledby={labelId}
+					bind:value={writeTarget}
+					on:change={saveWriteTarget}
+				>
+					<option value="chat"
+						>{$i18n.t('settings.personal.personalization.memory.writeTarget.chat')}</option
+					>
+					<option value="account">
+						{$i18n.t('settings.personal.personalization.memory.writeTarget.account')}
+					</option>
+				</SettingsSelect>
+			</UserSettingRow>
+
+			{#if $config?.features?.enable_memories ?? false}
 				<div bind:this={memoryListElement}>
 					<div class="mb-1 flex items-center">
 						<div class="text-xs text-base-800 dark:text-base-200">

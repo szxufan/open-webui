@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.events import EVENTS, publish_event
 from open_webui.internal.db import get_async_session
+from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.models.memories import Memories, MemoryModel
 from open_webui.models.users import Users
@@ -14,14 +15,16 @@ from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.routers.folders import check_folder_read_access
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.memory import (
     clean_memory_content,
     clean_memory_path,
-    get_memory_folder,
-    is_folder_only,
     list_memory_path_groups,
     memory_vector_text,
+    purge_chat_memories,
     read_memory_path_rows,
+    resolve_memory_policy,
+    scoped_memory_operations,
     search_memory_rows,
     validate_memory_operations,
 )
@@ -72,6 +75,7 @@ class AddMemoryForm(BaseModel):
     type: Literal['user', 'context'] = 'context'
     path: str | None = None
     folder_id: str | None = None
+    chat_id: str | None = None
 
 
 class MemoryUpdateModel(BaseModel):
@@ -121,6 +125,7 @@ def _memory_metadata(memory: MemoryModel) -> dict:
         'type': memory.type,
         'path': memory.path,
         'folder_id': memory.folder_id,
+        'chat_id': memory.chat_id,
     }
 
 
@@ -165,8 +170,8 @@ async def reindex_memory_vectors_for_user(
 
 async def get_request_chat_memories(request: Request, user) -> list[MemoryModel]:
     """The memories the chat making this request can see."""
-    folder = await get_memory_folder(user, getattr(request.state, 'metadata', None))
-    return await Memories.get_chat_memories(user.id, folder.id if folder else None, folder_only=is_folder_only(folder))
+    policy = await resolve_memory_policy(user, getattr(request.state, 'metadata', None))
+    return await policy.visible_memories(user.id)
 
 
 async def upsert_memory_vectors_or_reindex(request: Request, user, items: list[dict]) -> None:
@@ -198,8 +203,16 @@ async def add_memory(
     content = clean_memory_content(form_data.content)
     path = clean_memory_path(form_data.path)
     folder_id = None
+    chat_id = None
+    if form_data.folder_id and form_data.chat_id:
+        raise HTTPException(status_code=400, detail='A memory belongs to a folder or a chat, not both')
     if form_data.folder_id:
         folder_id = (await check_folder_read_access(request, form_data.folder_id, user, None)).id
+    elif form_data.chat_id:
+        # Chat memories are private to the chat's owner.
+        if not await Chats.is_chat_owner(form_data.chat_id, user.id):
+            raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
+        chat_id = form_data.chat_id
     memory = await Memories.insert_new_memory(
         user.id,
         content,
@@ -207,6 +220,7 @@ async def add_memory(
         path=path,
         meta={'created_by': 'manual'},
         folder_id=folder_id,
+        chat_id=chat_id,
     )
 
     vector = await request.app.state.EMBEDDING_FUNCTION(
@@ -239,7 +253,7 @@ async def add_memory(
 
 
 @router.post('/update', response_model=list[dict])
-async def update_memories(
+async def update_memories(  # noqa: C901 - coordinate scoped writes and vector compensation
     request: Request,
     form_data: UpdateMemoriesForm,
     user=Depends(get_verified_user),
@@ -250,10 +264,8 @@ async def update_memories(
     metadata = getattr(request.state, 'metadata', {}) or {}
     model = metadata.get('model')
     source = form_data.source or 'tool'
-    folder = await get_memory_folder(user, metadata)
-    for operation in operations:
-        if operation.get('action') == 'add':
-            operation['folder_id'] = folder.id if folder else None
+    # Where new memories go, and which stored ones may change, follow the chat's memory policy.
+    visible_ids = await scoped_memory_operations(user, metadata, operations)
     for operation in operations:
         if operation.get('action') in {'add', 'replace', 'move'}:
             operation['meta'] = {
@@ -263,11 +275,43 @@ async def update_memories(
                 'model': model.get('id') if isinstance(model, dict) else None,
             }
 
+    required_chat_id = metadata.get('chat_id')
+    required_chat_id = required_chat_id if is_saved_chat_id(required_chat_id) else None
+    created_memory_ids = []
+
+    async def require_active_chat():
+        # A shared chat's replier does not own it; what matters is that the chat is still there. The lookup
+        # raises when it fails: a momentary database error must not read as a deleted chat and purge its memories.
+        if not required_chat_id or await Chats.chat_exists(required_chat_id):
+            return
+        # The delete may have purged before this transaction committed. Repeat it before aborting the write.
+        await purge_chat_memories([required_chat_id])
+        # Account/folder writes do not have chat_id on the row, so compensate this request's own additions too.
+        for memory_id in created_memory_ids:
+            await Memories.delete_memory_by_id_and_user_id(memory_id, user.id)
+        if created_memory_ids:
+            try:
+                await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{user.id}', ids=created_memory_ids)
+            except Exception as e:
+                log.error(f'Error deleting memory vectors for deleted chat write: {e}')
+        raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
+
     try:
-        results = await Memories.apply_memory_operations(user.id, operations)
+        results = await Memories.apply_memory_operations(
+            user.id,
+            operations,
+            visible_ids=visible_ids,
+            required_chat_id=required_chat_id,
+        )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
+    created_memory_ids.extend(
+        result['memory'].id
+        for result in results
+        if result.get('status') == 'created' and isinstance(result.get('memory'), MemoryModel)
+    )
+    await require_active_chat()
     upsert_items = []
     delete_ids = []
     response = []
@@ -295,8 +339,11 @@ async def update_memories(
             delete_ids.append(result['id'])
         response.append(result)
 
+    await require_active_chat()
     if upsert_items:
         await upsert_memory_vectors_or_reindex(request, user, upsert_items)
+        # If deletion raced the embedding/upsert, this final purge cannot be followed by another write here.
+        await require_active_chat()
 
     if delete_ids:
         await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{user.id}', ids=delete_ids)

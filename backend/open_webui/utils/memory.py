@@ -3,14 +3,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import false, true
 from open_webui.models.chats import Chat, Chats
 from open_webui.models.config import Config
-from open_webui.models.folders import Folder, FolderModel, Folders
-from open_webui.models.memories import Memories
+from open_webui.models.folders import FolderModel, Folders
+from open_webui.models.memories import Memories, MemoryModel
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.folders import has_folder_access
 from open_webui.utils.chat_id import is_saved_chat_id
@@ -265,17 +266,385 @@ async def get_memory_folder(user, metadata: dict | None) -> FolderModel | None:
     return folder
 
 
+async def get_memory_folder_chain(user, folder: FolderModel | None) -> list[FolderModel]:
+    """The chat's folders, outermost first. A parent the user cannot read ends the chain."""
+    chain = []
+    seen_ids = set()
+    while folder and folder.id not in seen_ids:
+        seen_ids.add(folder.id)
+        chain.append(folder)
+        parent = await Folders.get_folder_by_id(folder.parent_id) if folder.parent_id else None
+        if parent and user.role != 'admin' and not await has_folder_access(user.id, parent, 'read', db=None):
+            parent = None
+        folder = parent
+    chain.reverse()
+    return chain
+
+
+MEMORY_ACCOUNT_TARGET = 'account'
+MEMORY_CHAT_TARGET = 'chat'
+FOLDER_TARGET_PREFIX = 'folder:'
+
+
+def folder_memory_target(folder_id: str) -> str:
+    return f'{FOLDER_TARGET_PREFIX}{folder_id}'
+
+
+def _optional_bool(value) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def normalize_memory_policy(raw) -> dict:
+    """Shape-only validation of a stored or requested policy; ``None`` leaves that source at its default."""
+    raw = raw if isinstance(raw, dict) else {}
+    raw_folders = raw.get('folders')
+    folders = (
+        {str(folder_id): enabled for folder_id, enabled in raw_folders.items() if isinstance(enabled, bool)}
+        if isinstance(raw_folders, dict)
+        else {}
+    )
+    write_target = raw.get('write_target')
+    is_folder_target = (
+        isinstance(write_target, str)
+        and write_target.startswith(FOLDER_TARGET_PREFIX)
+        and len(write_target) > len(FOLDER_TARGET_PREFIX)
+    )
+    valid_target = isinstance(write_target, str) and (
+        write_target in {MEMORY_ACCOUNT_TARGET, MEMORY_CHAT_TARGET} or is_folder_target
+    )
+    return {
+        'account': _optional_bool(raw.get('account')),
+        'chat': _optional_bool(raw.get('chat')),
+        'folders': folders,
+        'write_target': write_target if valid_target else None,
+    }
+
+
+async def user_memory_defaults(user) -> dict:
+    """Defaults for new chats: the account and chat sources and the write target. The old ``memory`` bool sets none."""
+    settings = getattr(user, 'settings', None)
+    ui = getattr(settings, 'ui', None) if settings is not None else None
+    ui = ui if isinstance(ui, dict) else {}
+    defaults = await Config.get('ui.default_interface_settings')
+    defaults = defaults if isinstance(defaults, dict) else {}
+    own = normalize_memory_policy(ui.get('memory_policy'))
+    inherited = normalize_memory_policy(defaults.get('memory_policy'))
+
+    def pick(key):
+        return own[key] if own[key] is not None else inherited[key]
+
+    return {
+        'account': pick('account') is True,
+        'chat': pick('chat') if pick('chat') is not None else True,
+        'write_target': pick('write_target') or MEMORY_CHAT_TARGET,
+    }
+
+
+def folder_memory_default(folder: FolderModel) -> bool:
+    policy = (folder.data or {}).get('memory_policy')
+    return isinstance(policy, dict) and policy.get('default_enabled') is True
+
+
+@dataclass
+class MemoryPolicy:
+    """Which memory sources one chat may use. Resolved by ``resolve_memory_policy``; never trusted from the client."""
+
+    chat_id: str | None = None
+    account: bool = False
+    chat: bool = False
+    folders: list[tuple[FolderModel, bool]] = field(default_factory=list)  # root to leaf
+    write_target: str | None = None  # 'chat', 'account' or 'folder:<id>'; None disables adding
+    search_account: bool = False
+    search_folder_ids: list[str] = field(default_factory=list)
+
+    @property
+    def enabled(self) -> bool:
+        return self.account or self.chat or bool(self.folder_ids)
+
+    @property
+    def folder_ids(self) -> list[str]:
+        return [folder.id for folder, enabled in self.folders if enabled]
+
+    @property
+    def cross_chat(self) -> bool:
+        return self.search_account or bool(self.search_folder_ids)
+
+    def allows(self, source: str) -> bool:
+        if source == MEMORY_ACCOUNT_TARGET:
+            return self.account
+        if source == MEMORY_CHAT_TARGET:
+            return self.chat
+        return source.startswith(FOLDER_TARGET_PREFIX) and source[len(FOLDER_TARGET_PREFIX) :] in self.folder_ids
+
+    def write_scope(self) -> tuple[str | None, str | None]:
+        """The ``(folder_id, chat_id)`` new memories get for this chat's write target."""
+        target = self.write_target
+        if target and target.startswith(FOLDER_TARGET_PREFIX):
+            return target[len(FOLDER_TARGET_PREFIX) :], None
+        return None, self.chat_id if target == MEMORY_CHAT_TARGET else None
+
+    async def visible_memories(self, user_id: str) -> list[MemoryModel]:
+        return (
+            await Memories.get_chat_memories(
+                user_id,
+                include_account=self.account,
+                folder_ids=self.folder_ids,
+                chat_id=self.chat_id if self.chat else None,
+            )
+            or []
+        )
+
+
+async def resolve_memory_policy(user, metadata: dict | None) -> MemoryPolicy:
+    """The memory sources for the chat making this request.
+
+    Saved chats use the policy stored on them; temporary chats may send one. Either way every folder source must be in
+    the chat's own folder chain, and the write target must be an enabled source.
+    """
+    metadata = metadata or {}
+    chat_id = metadata.get('chat_id')
+    defaults = await user_memory_defaults(user)
+    chain = await get_memory_folder_chain(user, await get_memory_folder(user, metadata))
+
+    stored = None
+    if is_saved_chat_id(chat_id):
+        stored = await Chats.get_chat_memory_policy(chat_id, user.id)
+        if stored is None:
+            stored = await Chats.get_chat_memory_policy(chat_id)
+    override = normalize_memory_policy(stored if stored is not None else metadata.get('memory_policy'))
+
+    account = override['account'] if override['account'] is not None else defaults['account']
+    chat = override['chat'] if override['chat'] is not None else defaults['chat']
+    folders = []
+    for folder in chain:
+        enabled = override['folders'].get(folder.id)
+        folders.append((folder, enabled if enabled is not None else folder_memory_default(folder)))
+
+    policy = MemoryPolicy(
+        chat_id=chat_id,
+        account=account,
+        chat=chat,
+        folders=folders,
+        search_account=account,
+        search_folder_ids=[folder.id for folder, enabled in folders if enabled],
+    )
+
+    # The write target must be an enabled source. An unusable one falls back to the chat, never to a wider scope.
+    def usable(target: str | None) -> bool:
+        if target == MEMORY_CHAT_TARGET:
+            return policy.chat and is_saved_chat_id(chat_id)
+        return target is not None and policy.allows(target)
+
+    write_target = override['write_target'] or defaults['write_target']
+    if not usable(write_target):
+        write_target = MEMORY_CHAT_TARGET
+    policy.write_target = write_target if usable(write_target) else None
+    return policy
+
+
+async def scoped_memory_operations(user, metadata: dict | None, operations: list[dict]) -> set[str]:
+    """Point the operations' additions at the chat's write target; return the ids of memories it may change."""
+    policy = await resolve_memory_policy(user, metadata)
+    if not policy.write_target and any(operation.get('action') == 'add' for operation in operations):
+        raise HTTPException(status_code=403, detail='Adding memories is disabled for this chat')
+    folder_id, chat_id = policy.write_scope()
+    for operation in operations:
+        if operation.get('action') == 'add':
+            operation['folder_id'] = folder_id
+            operation['chat_id'] = chat_id
+    return {memory.id for memory in await policy.visible_memories(user.id)}
+
+
 async def get_chat_search_condition(user, metadata: dict | None):
-    """Past chats this chat may look up: its folder's if that is Folder only, else all but Folder only folders'."""
-    folder = await get_memory_folder(user, metadata)
-    if is_folder_only(folder):
-        return Chat.folder_id == folder.id
-    return ~select(Folder.id).where(Folder.id == Chat.folder_id, Folder.data['memory'].as_string() == 'folder').exists()
+    """Past chats this chat may look up: the user's own with the account source, else the enabled folders'."""
+    policy = await resolve_memory_policy(user, metadata)
+    if policy.search_account:
+        return true()
+    if policy.search_folder_ids:
+        return Chat.folder_id.in_(policy.search_folder_ids)
+    return false()
 
 
-def is_folder_only(folder: FolderModel | None) -> bool:
-    """Whether the folder's chats use only its own memories, leaving out account memories."""
-    return bool(folder) and (folder.data or {}).get('memory') == 'folder'
+def render_memory_context(rendered: str, sources: set[str]) -> str:
+    return f'{MEMORY_CONTEXT_OPEN[:-1]} sources="{",".join(sorted(sources))}">\n{rendered}\n{MEMORY_CONTEXT_CLOSE}'
+
+
+def recall_sources(result: str) -> list[str] | None:
+    """Sources named by a saved recall result; None for results saved before recalls recorded their sources."""
+    match = re.match(rf'{re.escape(MEMORY_CONTEXT_OPEN[:-1])} sources="([^"]*)">', result or '')
+    return match.group(1).split(',') if match and match.group(1) else ([] if match else None)
+
+
+def _recall_output_text(item: dict) -> str:
+    output = item.get('output')
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list):
+        return '\n'.join(
+            part.get('text', '')
+            for part in output
+            if isinstance(part, dict) and part.get('type') in {'input_text', 'text', 'output_text'}
+        )
+    return ''
+
+
+def _without_context_summary(message: dict) -> dict:
+    if not isinstance(message, dict):
+        return message
+    keys = {'contextSummary', 'context_summary', 'contextSummaryReplyId'}
+    cleaned = {key: value for key, value in message.items() if key not in keys} if keys & message.keys() else message
+    output = cleaned.get('output')
+    if not isinstance(output, list):
+        return cleaned
+    output_changed = False
+    cleaned_output = []
+    for item in output:
+        if isinstance(item, dict) and item.get('type') == 'open_webui:context_compaction' and item.get('summary'):
+            item = {key: value for key, value in item.items() if key != 'summary'}
+            output_changed = True
+        cleaned_output.append(item)
+    return {**cleaned, 'output': cleaned_output} if output_changed else cleaned
+
+
+def _prune_stored_recall_outputs(messages: list[dict], policy: MemoryPolicy) -> tuple[list[dict], bool]:
+    """Apply the source check before stored output conversion; also report whether anything was removed."""
+    result = []
+    removed = False
+    for message in messages:
+        output = message.get('output')
+        if not isinstance(output, list):
+            result.append(message)
+            continue
+        recall_ids = {
+            item.get('call_id') or item.get('id')
+            for item in output
+            if isinstance(item, dict) and item.get('type') == 'function_call' and item.get('name') == 'recall_memories'
+        }
+        stale_ids = {
+            item.get('call_id')
+            for item in output
+            if isinstance(item, dict)
+            and item.get('type') == 'function_call_output'
+            and item.get('call_id') in recall_ids
+            and (
+                (sources := recall_sources(_recall_output_text(item))) is None
+                or any(not policy.allows(source) for source in sources)
+            )
+        }
+        if not stale_ids:
+            result.append(message)
+            continue
+        removed = True
+        # A call that carries only an id goes with its result too.
+        kept_output = [
+            item
+            for item in output
+            if not isinstance(item, dict) or (item.get('call_id') or item.get('id')) not in stale_ids
+        ]
+        if kept_output or (get_content_from_message(message) or '').strip():
+            result.append({**message, 'output': kept_output})
+    return result, removed
+
+
+def has_recall_results(messages: list[dict] | None) -> bool:
+    """Whether any message holds a ``recall_memories`` call; only then is there anything for pruning to remove."""
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        if any(
+            (call.get('function') or {}).get('name') == 'recall_memories' for call in message.get('tool_calls') or []
+        ):
+            return True
+        output = message.get('output')
+        if isinstance(output, list) and any(
+            isinstance(item, dict) and item.get('type') == 'function_call' and item.get('name') == 'recall_memories'
+            for item in output
+        ):
+            return True
+    return False
+
+
+def prune_recall_results(messages: list[dict], policy: MemoryPolicy) -> list[dict]:
+    """Drop earlier ``recall_memories`` results that name a source this chat can no longer use.
+
+    Legacy results without recorded sources are dropped too: they may hold account or folder memories that are now off.
+    """
+    messages, output_pruned = _prune_stored_recall_outputs(messages, policy)
+    recall_ids = {
+        tool_call.get('id')
+        for message in messages
+        for tool_call in message.get('tool_calls') or []
+        if (tool_call.get('function') or {}).get('name') == 'recall_memories'
+    }
+    stale_ids = set()
+    for message in messages:
+        call_id = message.get('tool_call_id')
+        if message.get('role') == 'tool' and call_id in recall_ids:
+            sources = recall_sources(get_content_from_message(message) or '')
+            if sources is None or any(not policy.allows(source) for source in sources):
+                stale_ids.add(call_id)
+
+    pruned = []
+    for message in messages:
+        if message.get('role') == 'tool' and message.get('tool_call_id') in stale_ids:
+            continue
+        if message.get('role') == 'assistant' and message.get('tool_calls'):
+            kept = [tool_call for tool_call in message['tool_calls'] if tool_call.get('id') not in stale_ids]
+            if len(kept) != len(message['tool_calls']):
+                message = {**message, 'tool_calls': kept}
+                if not kept and not (message.get('content') or '').strip():
+                    continue
+        pruned.append(message)
+    # An existing checkpoint may already contain a stale recall, so force a fresh summary after pruning.
+    if output_pruned or stale_ids:
+        pruned = [_without_context_summary(message) for message in pruned]
+    return pruned
+
+
+def _without_recall_outputs(messages) -> list:
+    """These messages without their earlier ``recall_memories`` calls and results; untouched ones keep their dicts."""
+    kept = []
+    for message in messages or []:
+        output = message.get('output') if isinstance(message, dict) else None
+        if isinstance(output, list):
+            call_ids = {
+                item.get('call_id')
+                for item in output
+                if isinstance(item, dict)
+                and item.get('type') == 'function_call'
+                and item.get('name') == 'recall_memories'
+            }
+            if call_ids:
+                message = {**message, 'output': [item for item in output if item.get('call_id') not in call_ids]}
+        # A summary may already contain recalled text; a new chat rebuilds its own checkpoint instead.
+        message = _without_context_summary(message)
+        kept.append(message)
+    return kept
+
+
+def without_chat_memory(chat: dict) -> dict:
+    """A chat's content as a new chat starts from it: no memory overrides and none of the original's recalls."""
+    chat = {**(chat or {})}
+    chat.pop('memory_policy', None)
+    if isinstance(chat.get('messages'), list):
+        chat['messages'] = _without_recall_outputs(chat['messages'])
+    history = chat.get('history')
+    if isinstance(history, dict) and isinstance(history.get('messages'), dict):
+        messages = history['messages']
+        chat['history'] = {**history, 'messages': dict(zip(messages, _without_recall_outputs(messages.values())))}
+    return chat
+
+
+async def purge_chat_memories(chat_ids: list[str]) -> None:
+    """Delete chat-scoped memories and their vectors when chats are deleted."""
+    from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
+
+    deleted = await Memories.delete_memories_by_chat_ids(chat_ids)
+    for user_id, memory_ids in deleted.items():
+        try:
+            await ASYNC_VECTOR_DB_CLIENT.delete(collection_name=f'user-memory-{user_id}', ids=memory_ids)
+        except Exception as e:
+            log.error(f'Error deleting memory vectors for chat: {e}')
 
 
 def validate_memory_operations(form_data) -> list[dict]:
@@ -317,13 +686,11 @@ def model_allows_memory(model: dict | None) -> bool:
     return ((model or {}).get('info', {}).get('meta', {}).get('capabilities') or {}).get('memory', True)
 
 
-async def memory_context_enabled(user, features: dict) -> bool:
-    """Whether this request asked for memory context and the user may have it."""
-    if not (
-        features.get('memory')
-        and await Config.get('memories.enable')
-        and await Config.get('memories.system_context.enable')
-    ):
+async def memory_context_enabled(user, features: dict, policy: MemoryPolicy | None) -> bool:
+    """Whether this request asked for memory context, the user may have it, and the chat has a source to recall."""
+    if policy is None or not (policy.enabled and features.get('memory')):
+        return False
+    if not (await Config.get('memories.enable') and await Config.get('memories.system_context.enable')):
         return False
     # features is client-supplied; re-check the permission the native FC path enforces.
     return getattr(user, 'role', None) == 'admin' or await has_permission(
@@ -333,11 +700,107 @@ async def memory_context_enabled(user, features: dict) -> bool:
     )
 
 
+def memory_source(memory) -> str:
+    """The policy source a memory row belongs to."""
+    if memory.chat_id:
+        return MEMORY_CHAT_TARGET
+    return folder_memory_target(memory.folder_id) if memory.folder_id else MEMORY_ACCOUNT_TARGET
+
+
+def _recall_sections(memories, sources: dict[str, str], query: str):
+    """Lines to recall from the stored memories, by section: account, chat and each folder on their own."""
+    # The two context sections mix sources, so each section also records the sources it drew on.
+    sections = {'account': [], 'chat': [], 'neighborhood': [], 'context': []}
+    section_sources = {key: set() for key in sections}
+    seen_ids = set()
+    user_rows = sorted(
+        (memory for memory in memories if memory.type == 'user'),
+        key=lambda item: (item.path or '', item.updated_at or 0, item.id or ''),
+    )
+    for memory in user_rows:
+        source = sources[memory.id]
+        sections.setdefault(source, []).append(memory_label(memory))
+        section_sources.setdefault(source, set()).add(source)
+        seen_ids.add(memory.id)
+
+    for hint in memory_path_hints(query, memories):
+        for memory in search_memory_rows(memories, path=hint, memory_type='context', limit=4):
+            if memory.id in seen_ids:
+                continue
+            seen_ids.add(memory.id)
+            sections['neighborhood'].append(memory_label(memory))
+            section_sources['neighborhood'].add(sources[memory.id])
+    return sections, section_sources, seen_ids
+
+
+def _add_vector_results(results, sections, section_sources, seen_ids, visible_ids, sources) -> None:
+    """Add the vector search's hits to the sections, keeping only those that belong to a visible source."""
+    if not (results and hasattr(results, 'documents') and results.documents):
+        return
+    for doc_idx, doc in enumerate(results.documents[0]):
+        if not doc:
+            continue
+
+        metadata = {}
+        if results.metadatas and results.metadatas[0] and len(results.metadatas[0]) > doc_idx:
+            metadata = results.metadatas[0][doc_idx] or {}
+
+        memory_id = None
+        if results.ids and results.ids[0] and len(results.ids[0]) > doc_idx:
+            memory_id = results.ids[0][doc_idx]
+        # A hit outside the enabled sources, or one that cannot be attributed to a source, is dropped.
+        if memory_id in seen_ids or memory_id not in visible_ids:
+            continue
+        seen_ids.add(memory_id)
+
+        content = str(doc)
+        if metadata.get('path') and content.startswith(f'{metadata.get("path")}\n'):
+            content = content[len(metadata.get('path')) + 1 :]
+        label = f'{metadata.get("path")}: {content}' if metadata.get('path') else content
+        key = sources[memory_id] if Memories.normalize_memory_type(metadata.get('type')) == 'user' else 'context'
+        sections.setdefault(key, []).append(label)
+        section_sources.setdefault(key, set()).add(sources[memory_id])
+
+
+def _render_recall(policy: MemoryPolicy, sections: dict, section_sources: dict, sent: str):
+    """The sections as titled parts without lines already in `sent`, with every source they drew on."""
+    folder_names = {folder.id: folder.name for folder, _ in policy.folders}
+    titles = {'account': 'User Memory', 'chat': 'Chat Memory', 'context': 'Relevant Context'}
+
+    def title(key: str) -> str:
+        if key.startswith(FOLDER_TARGET_PREFIX):
+            folder_id = key[len(FOLDER_TARGET_PREFIX) :]
+            return f'Folder Memory: {folder_names.get(folder_id, folder_id)}'
+        return titles.get(key, 'Memory Neighborhood')
+
+    parts = []
+    used_sources = set()
+    order = [
+        'account',
+        *(folder_memory_target(folder_id) for folder_id in folder_names),
+        'chat',
+        'neighborhood',
+        'context',
+    ]
+    for source_key in order:
+        if not sections.get(source_key):
+            continue
+        ordered = sorted(
+            (memory for memory in sections[source_key] if f'- {memory}\n' not in sent),
+            key=lambda memory: (memory.casefold(), memory),
+        )
+        if not ordered:
+            continue
+        parts.append((source_key, f'[{title(source_key)}]\n' + '\n'.join(f'- {memory}' for memory in ordered)))
+        used_sources |= section_sources[source_key]
+    return parts, used_sources
+
+
 async def recall_memories(
-    request, messages: list[dict], user, model: dict | None = None, sent: str = '', folder: FolderModel | None = None
+    request, messages: list[dict], user, model: dict | None = None, sent: str = '', policy: MemoryPolicy = None
 ) -> str:
-    """Recall memories for the latest turn, leaving out any whose line is already in the earlier recall text `sent`."""
-    if not model_allows_memory(model):
+    """Recall the chat's enabled sources for the latest turn, leaving out lines already in the earlier recall `sent`."""
+    if not model_allows_memory(model) or policy is None:
         return ''
 
     target = get_last_user_message_item(messages)
@@ -360,80 +823,23 @@ async def recall_memories(
     if not query:
         return ''
 
-    memories = (
-        await Memories.get_chat_memories(user.id, folder.id if folder else None, folder_only=is_folder_only(folder))
-        or []
-    )
+    memories = await policy.visible_memories(user.id)
     visible_ids = {memory.id for memory in memories}
+    sources = {memory.id: memory_source(memory) for memory in memories}
     results = None
-    try:
-        from open_webui.routers.memories import QueryMemoryForm, query_memory
+    if memories:
+        try:
+            from open_webui.routers.memories import QueryMemoryForm, query_memory
 
-        # Other folders' memories are dropped below, so ask for more than are kept.
-        results = await query_memory(request, QueryMemoryForm(content=query, k=16), user)
-    except Exception as e:
-        log.debug(e)
+            # Other sources' memories are dropped below, so ask for more than are kept.
+            results = await query_memory(request, QueryMemoryForm(content=query, k=16), user)
+        except Exception as e:
+            log.debug(e)
 
-    sections = {'user': [], 'folder': [], 'neighborhood': [], 'context': []}
-    seen_ids = set()
-    for key, rows in (
-        ('user', [memory for memory in memories if memory.type == 'user' and not memory.folder_id]),
-        ('folder', [memory for memory in memories if memory.type == 'user' and memory.folder_id]),
-    ):
-        for memory in sorted(rows, key=lambda item: (item.path or '', item.updated_at or 0, item.id or '')):
-            seen_ids.add(memory.id)
-            sections[key].append(memory_label(memory))
+    sections, section_sources, seen_ids = _recall_sections(memories, sources, query)
+    _add_vector_results(results, sections, section_sources, seen_ids, visible_ids, sources)
 
-    for hint in memory_path_hints(query, memories):
-        for memory in search_memory_rows(
-            memories,
-            path=hint,
-            memory_type='context',
-            limit=4,
-        ):
-            if memory.id in seen_ids:
-                continue
-            seen_ids.add(memory.id)
-            sections['neighborhood'].append(memory_label(memory))
-
-    if results and hasattr(results, 'documents') and results.documents:
-        for doc_idx, doc in enumerate(results.documents[0]):
-            if not doc:
-                continue
-
-            metadata = {}
-            if results.metadatas and results.metadatas[0] and len(results.metadatas[0]) > doc_idx:
-                metadata = results.metadatas[0][doc_idx] or {}
-
-            memory_id = None
-            if results.ids and results.ids[0] and len(results.ids[0]) > doc_idx:
-                memory_id = results.ids[0][doc_idx]
-            if memory_id and (memory_id in seen_ids or memory_id not in visible_ids):
-                continue
-            if memory_id:
-                seen_ids.add(memory_id)
-
-            content = str(doc)
-            if metadata.get('path') and content.startswith(f'{metadata.get("path")}\n'):
-                content = content[len(metadata.get('path')) + 1 :]
-            label = f'{metadata.get("path")}: {content}' if metadata.get('path') else content
-            sections[Memories.normalize_memory_type(metadata.get('type'))].append(label)
-
-    parts = []
-    for title, key in (
-        ('User Memory', 'user'),
-        ('Folder Memory', 'folder'),
-        ('Memory Neighborhood', 'neighborhood'),
-        ('Relevant Context', 'context'),
-    ):
-        if sections[key]:
-            ordered = sorted(
-                (memory for memory in sections[key] if f'- {memory}\n' not in sent),
-                key=lambda memory: (memory.casefold(), memory),
-            )
-            if not ordered:
-                continue
-            parts.append(f'[{title}]\n' + '\n'.join(f'- {memory}' for memory in ordered))
+    parts, used_sources = _render_recall(policy, sections, section_sources, sent)
     if not parts:
         return ''
 
@@ -447,8 +853,8 @@ async def recall_memories(
     except Exception:
         context_limit = 2000
 
-    user_parts = [part for part in parts if part.startswith('[User Memory]')]
-    context_parts = [part for part in parts if not part.startswith('[User Memory]')]
+    user_parts = [text for key, text in parts if key in {'account', 'chat'}]
+    context_parts = [text for key, text in parts if key not in {'account', 'chat'}]
     rendered = '\n\n'.join(
         [
             '\n\n'.join(user_parts)[:user_limit],
@@ -458,13 +864,11 @@ async def recall_memories(
     if not rendered:
         return ''
 
-    return f'{MEMORY_CONTEXT_OPEN}\n{rendered}\n{MEMORY_CONTEXT_CLOSE}'
+    return render_memory_context(rendered, used_sources)
 
 
-async def add_memory_context(
-    request, form_data: dict, user, model: dict | None = None, folder: FolderModel | None = None
-):
-    context = await recall_memories(request, form_data.get('messages', []), user, model, folder=folder)
+async def add_memory_context(request, form_data: dict, user, model: dict | None = None, policy: MemoryPolicy = None):
+    context = await recall_memories(request, form_data.get('messages', []), user, model, policy=policy)
     target = get_last_user_message_item(form_data.get('messages', []))
     if context and target is not None:
         content = target.get('content') or ''
@@ -538,6 +942,32 @@ async def review_memory_after_turn(
     task.add_done_callback(log_failure)
 
 
+def _shorten(text: str) -> str:
+    return f'{text[:1000]}\n...(truncated)...\n{text[-400:]}' if len(text) > 1600 else text
+
+
+def _review_transcript(messages: list[dict], assistant_content: str) -> str:
+    """The last few turns and the final answer, each shortened, as the text the review reads."""
+    lines = []
+    for message in messages[-16:]:
+        role = message.get('role', '')
+        content = message.get('content', '')
+        if not isinstance(content, str):
+            content = get_content_from_message(message) or ''
+        content = content.strip()
+        if role in {'user', 'assistant'} and content:
+            lines.append(f'{role}: {_shorten(content)}')
+    if assistant_content.strip():
+        lines.append(f'assistant_final: {_shorten(assistant_content.strip())}')
+    return '\n\n'.join(lines)
+
+
+async def _review_memory_chat_exists(metadata: dict) -> bool:
+    """Whether the chat a review belongs to still exists; a shared chat's replier does not own it."""
+    chat_id = metadata.get('chat_id')
+    return not is_saved_chat_id(chat_id) or await Chats.chat_exists(chat_id)
+
+
 async def _review_memory(
     *,
     request,
@@ -548,10 +978,15 @@ async def _review_memory(
     assistant_message: dict,
     messages: list[dict],
 ) -> None:
-    folder = await get_memory_folder(user, metadata)
-    existing_memories = await Memories.get_chat_memories(
-        user.id, folder.id if folder else None, folder_only=is_folder_only(folder)
-    )
+    # A review may outlive its chat. Do not generate or write memories for a deleted chat.
+    if not await _review_memory_chat_exists(metadata):
+        return
+    # Resolved again here: the chat's switches may have changed since the review was scheduled. Review adds
+    # memories, so it needs a source to write to.
+    policy = await resolve_memory_policy(user, metadata)
+    if not policy.write_target:
+        return
+    existing_memories = await policy.visible_memories(user.id)
     existing_lines = [
         f'- id={memory.id} type={memory.type} path={memory.path or ""} content={memory.content}'
         for memory in (existing_memories or [])[:80]
@@ -561,25 +996,6 @@ async def _review_memory(
     if not isinstance(assistant_content, str):
         assistant_content = ''
 
-    transcript_lines = []
-    for message in messages[-16:]:
-        role = message.get('role', '')
-        content = message.get('content', '')
-        if not isinstance(content, str):
-            content = get_content_from_message(message) or ''
-        content = content.strip()
-        if role not in {'user', 'assistant'} or not content:
-            continue
-        if len(content) > 1600:
-            content = f'{content[:1000]}\n...(truncated)...\n{content[-400:]}'
-        transcript_lines.append(f'{role}: {content}')
-
-    if assistant_content.strip():
-        assistant_final = assistant_content.strip()
-        if len(assistant_final) > 1600:
-            assistant_final = f'{assistant_final[:1000]}\n...(truncated)...\n{assistant_final[-400:]}'
-        transcript_lines.append(f'assistant_final: {assistant_final}')
-
     model_id = model.get('id') if isinstance(model, dict) else form_data.get('model')
     operations = await _generate_memory_operations(
         request=request,
@@ -587,9 +1003,9 @@ async def _review_memory(
         model_id=model_id,
         metadata=metadata,
         existing_text='\n'.join(existing_lines) if existing_lines else '(none)',
-        transcript='\n\n'.join(transcript_lines),
+        transcript=_review_transcript(messages, assistant_content),
     )
-    if operations:
+    if operations and await _review_memory_chat_exists(metadata):
         from open_webui.routers.memories import UpdateMemoriesForm, update_memories
 
         await update_memories(request, UpdateMemoriesForm(operations=operations, source='background_review'), user)
@@ -614,7 +1030,8 @@ Memory types:
 
 Rules:
 - Save enduring details that can improve future conversations.
-- Do not save one-off activity, meals, temporary mood, routine daily events, or other short-lived details unless the user explicitly asks to remember them.
+- Do not save one-off activity, meals, temporary mood, routine daily events, or other short-lived details
+  unless the user explicitly asks to remember them.
 - Do not save secrets, credentials, transient task steps, or unsupported guesses.
 - Use path when there is a clear path for the memory.
 - Leave path empty when there is no clear place for the memory.

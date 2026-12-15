@@ -40,6 +40,7 @@ from open_webui.utils.access_control.files import has_access_to_note_files
 from open_webui.utils.access_control.folders import has_folder_move_access, has_folder_write_access
 from open_webui.utils.access_control.notes import has_note_access
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.utils.memory import normalize_memory_policy, purge_chat_memories
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -552,6 +553,7 @@ async def get_note_chats_by_id(
 async def create_note_chat_by_id(
     request: Request,
     id: str,
+    form_data: dict | None = None,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
@@ -584,6 +586,12 @@ async def create_note_chat_by_id(
                 'history': {'messages': {}, 'currentId': None},
                 'messages': [],
                 'tags': [],
+                # The first turn's memory sources, kept the way the chat settings and the lazy creation save them.
+                **(
+                    {'memory_policy': normalize_memory_policy(form_data['memory_policy'])}
+                    if form_data and form_data.get('memory_policy')
+                    else {}
+                ),
             }
         ),
         db=db,
@@ -835,8 +843,13 @@ async def delete_note_by_id(
 
     try:
         await Notes.delete_note_by_id(id, db=db)
-        for chat_id in await Chats.get_internal_chat_ids_by_note_id(id, db=db):
-            await Chats.delete_chat_by_id(chat_id, db=db)
+        chat_ids = await Chats.get_internal_chat_ids_by_note_id(id, db=db)
+        deleted_chat_ids = []
+        for chat_id in chat_ids:
+            if await Chats.delete_chat_by_id(chat_id, db=db):
+                deleted_chat_ids.append(chat_id)
+        # Each deleted chat's own memories go with it.
+        await purge_chat_memories(deleted_chat_ids)
         await close_note(note)
 
         await publish_event(

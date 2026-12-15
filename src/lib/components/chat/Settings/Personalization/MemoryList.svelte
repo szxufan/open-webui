@@ -1,6 +1,6 @@
 <script
 	lang="ts"
-	generics="T extends { id: string; content: string; path?: string | null; folder_id?: string | null }"
+	generics="T extends { id: string; content: string; path?: string | null; folder_id?: string | null; chat_id?: string | null }"
 >
 	import { getContext } from 'svelte';
 	import type { Writable } from 'svelte/store';
@@ -108,7 +108,11 @@
 					<span class="flex-1 truncate text-xs text-base-800 dark:text-base-200">
 						{memory.content.split('\n')[0]}
 					</span>
-					{#if memory.folder_id && folderNames.has(memory.folder_id)}
+					{#if memory.chat_id}
+						<span class="shrink-0 text-[0.625rem] text-base-400">
+							{$i18n.t('Chat Memory')}
+						</span>
+					{:else if memory.folder_id && folderNames.has(memory.folder_id)}
 						<span class="shrink-0 text-[0.625rem] text-base-400">
 							{folderNames.get(memory.folder_id)}
 						</span>

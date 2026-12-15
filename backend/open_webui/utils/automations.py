@@ -43,6 +43,7 @@ from open_webui.models.messages import MessageForm
 from open_webui.models.users import Users
 from open_webui.utils.auth import create_token
 from open_webui.utils.misc import parse_duration
+from open_webui.utils.memory import resolve_memory_policy
 from open_webui.utils.models import get_all_models
 from open_webui.utils.recurrence import (
     _resolve_tz,
@@ -626,15 +627,9 @@ async def _execute_automation(
             'automation_id': automation.id,
             'background_tasks': {},
         }
-        # Match the chat UI's memory preference, including inherited defaults.
         ui_settings = (user.settings.ui or {}) if user.settings else {}
-        memory = ui_settings.get('memory')
-        if memory is None:
-            defaults = await Config.get('ui.default_interface_settings') or {}
-            memory = defaults.get('memory')
-        if memory is None:
-            memory = await Config.get('memories.enable')
-        if memory:
+        # Memory follows the chat's own policy, the same way it does when the owner chats there.
+        if (await resolve_memory_policy(user, {'chat_id': chat.id})).enabled:
             form_data.setdefault('features', {})['memory'] = True
         # Tools ask for approval the way they do when the owner chats there: the chat's own mode, else their default.
         approval_mode = ((chat.chat or {}).get('params') or {}).get('tool_approval_mode') or (

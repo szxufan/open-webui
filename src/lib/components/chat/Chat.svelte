@@ -72,6 +72,7 @@
 		isCancelledFolderRequest,
 		updateFolderChatLists,
 		updateFolderDetails,
+		folderStates,
 		type FolderDetails
 	} from '$lib/stores/folderStates';
 	import { closeChatTabs } from '$lib/stores/chatViewStates';
@@ -112,6 +113,13 @@
 		isTemporaryChatId
 	} from '$lib/utils/chatId';
 	import { canUseTemporaryChats } from '$lib/utils/settings-access';
+	import {
+		buildMemoryFolderChain,
+		memoryDefaults,
+		normalizeMemoryPolicyOverride,
+		resolveMemoryPolicy,
+		type MemoryPolicyOverride
+	} from '$lib/utils/memory';
 	import { resumeTemporaryChat } from '$lib/apis';
 	import {
 		applyResponseStreamEvent,
@@ -284,6 +292,7 @@
 				models: string[];
 				params: Record<string, any>;
 				variables: Record<string, any>;
+				memory_policy: MemoryPolicyOverride;
 		  }) => any | Promise<any>)
 		| null = null;
 	export let onSelectEmbeddedChat: ((chatId: string) => void | Promise<void>) | null = null;
@@ -585,6 +594,27 @@
 	$: chatFolderId = (chat ? chat.folder_id : (draftFolderId ?? $selectedFolder?.id)) ?? null;
 	$: if ($machines) void checkFolderMachine(chatFolderId);
 
+	// This chat's folders with their memory defaults, outermost first. The sidebar list carries the tree;
+	// each folder's settings arrive with its details.
+	$: memoryFolderSources = buildMemoryFolderChain(
+		($_folders as any[]).map((folder) => ({
+			...folder,
+			data: $folderStates[folder.id]?.details?.data ?? folder.data
+		})),
+		chatFolderId
+	);
+	$: memoryAvailable =
+		!!$config?.features?.enable_memories &&
+		($user?.role === 'admin' || ($user?.permissions?.features?.memories ?? true));
+	$: memoryPolicy = memoryAvailable
+		? resolveMemoryPolicy({
+				defaults: memoryDefaults($settings),
+				folderSources: memoryFolderSources,
+				overrides: memoryOverrides,
+				chatId: $chatId
+			})
+		: null;
+
 	// Non-owners may reply when the sharing mode allows it, but cannot save chat edits.
 	$: isShared = chat != null && chat.user_id !== $user?.id;
 	$: if (isShared && $voiceCall) voiceCall.set(false);
@@ -718,6 +748,8 @@
 	};
 
 	let params = {};
+	// What this chat overrides of the account and folder memory defaults; sources left out follow them.
+	let memoryOverrides: MemoryPolicyOverride = {};
 	let chatVariables = {};
 	let showChatVariablesModal = false;
 	let loadedChatIdProp = '';
@@ -1021,6 +1053,9 @@
 		videoGenerationEnabled = input.videoGenerationEnabled ?? false;
 		selectedVideoModelId = input.selectedVideoModelId ?? '';
 		codeInterpreterEnabled = input.codeInterpreterEnabled ?? false;
+		// A draft only carries memory overrides for a chat that is not saved yet.
+		if (input.memoryOverrides)
+			memoryOverrides = normalizeMemoryPolicyOverride(input.memoryOverrides);
 	};
 
 	const restoreChatInput = async (storageChatInput: string | null) => {
@@ -1185,6 +1220,7 @@
 		};
 		messageStreams = {};
 		params = {};
+		memoryOverrides = {};
 		chatVariables = {};
 		chatFiles = [];
 		files = [];
@@ -3461,13 +3497,16 @@
 		// resetInput() must stay last: the selected model's defaults override the draft's selection.
 		if (!preserveInput) prompt = '';
 		files = [];
+		memoryOverrides = {};
 		const chatInputPrompt =
 			!prompt && (await restoreChatInput(sessionStorage.getItem(getChatInputKey())))
 				? prompt
 				: null;
 		if (input) files = [...input.files, ...files];
 		if (signal.aborted) return;
-		// Clear the previous chat first, so its id and history don't affect the new chat's defaults.
+		// Clear the previous chat first, so its id, folder, and history don't affect the new chat's defaults.
+		chat = null;
+		serverContextUsage = null;
 		await chatId.set('');
 		if (!machineIdOf(destinationFolder?.data)) {
 			selectedMachineId.set(
@@ -3477,8 +3516,6 @@
 		if (preserveTabs) {
 			chatIdProp = '';
 			loadedChatIdProp = '';
-			chat = null;
-			serverContextUsage = null;
 		}
 		await chatTitle.set('');
 
@@ -3799,6 +3836,7 @@
 
 				params = structuredClone(chatContent?.params ?? {});
 				delete params.note_id;
+				memoryOverrides = normalizeMemoryPolicyOverride(chatContent?.memory_policy);
 				chatFiles = structuredClone(chatContent?.files ?? []);
 
 				// Load tasks from chat-level DB field
@@ -4976,7 +5014,8 @@
 				const createdChat = await onCreateEmbeddedChat({
 					models: selectedModels,
 					params,
-					variables: chatVariables
+					variables: chatVariables,
+					memory_policy: memoryOverrides
 				});
 				if (!createdChat?.id) {
 					toast.error($i18n.t('Failed to create chat'));
@@ -4992,6 +5031,9 @@
 
 				params = structuredClone(createdChat?.chat?.params ?? {});
 				delete params.note_id;
+				memoryOverrides = normalizeMemoryPolicyOverride(
+					createdChat?.chat?.memory_policy ?? memoryOverrides
+				);
 				chatFiles = mergeFiles(chatFiles, createdChat?.chat?.files ?? []);
 				await onSelectEmbeddedChat?.(_chatId);
 			} else if ($temporaryChat) {
@@ -5388,6 +5430,8 @@
 						regenerationMessageId
 					}
 				);
+				// Nothing was sent, so the bridge must not wait for this reply.
+				if (completion === false) return { status: 'rejected' as const };
 				submittedRunIds = completion?.run_ids ?? (completion?.run_id ? [completion.run_id] : []);
 			} finally {
 				if (chatEventEmitter) clearInterval(chatEventEmitter);
@@ -5433,7 +5477,8 @@
 				web_search: webSearchActive
 			};
 
-		if ($settings?.memory ?? $config?.features?.enable_memories ?? false) {
+		// The server resolves the same sources from the chat's saved policy; this only says whether to use memory.
+		if (memoryPolicy?.enabled) {
 			features = { ...features, memory: true };
 		}
 
@@ -5473,6 +5518,7 @@
 			continueResponse?: boolean;
 		} = {}
 	) => {
+		const activeHistory = history;
 		const responseMessage = _history.messages[responseMessageId];
 		const userMessage = _history.messages[responseMessage.parentId];
 		const filesystemAttachment = userMessage?.files?.find(
@@ -5608,6 +5654,19 @@
 			$config?.features?.enable_tool_servers && (model.info?.meta?.capabilities?.terminal ?? true);
 		const useChatVariablesFallback = !_chatId || $temporaryChat || isTemporaryChatId(_chatId);
 
+		// The next turn must observe the latest saved policy, not race an earlier update request.
+		if (_chatId) await waitForMemoryPolicySaves(_chatId);
+		// A chat switch while waiting would send the previous chat's history with the new chat's controls.
+		if (history !== activeHistory || (_chatId && $chatId !== _chatId)) {
+			// chat:start already told the call overlay to expect this reply.
+			eventTarget.dispatchEvent(
+				new CustomEvent('chat:finish', { detail: { id: responseMessageId, content: '' } })
+			);
+			toast.info($i18n.t('The chat changed before this message could be sent.'));
+			// false means nothing was sent; null means the request itself failed.
+			return false;
+		}
+
 		const res = await generateOpenAIChatCompletion(
 			localStorage.token,
 			{
@@ -5653,6 +5712,8 @@
 				chat_id: _chatId || undefined,
 				folder_id:
 					$selectedFolder?.id ?? ($temporaryChat && draftFolderId ? draftFolderId : undefined),
+				// Read for a chat that is not saved yet; saved chats use the policy stored on them.
+				memory_policy: memoryOverrides,
 
 				id: responseMessageId,
 				...(messageIdsList ? { message_ids: messageIdsList } : {}),
@@ -5705,6 +5766,11 @@
 
 			history.messages[responseMessageId] = responseMessage;
 			history.currentId = responseMessageId;
+
+			// chat:start already told the call overlay to expect this reply.
+			eventTarget.dispatchEvent(
+				new CustomEvent('chat:finish', { detail: { id: responseMessageId, content: '' } })
+			);
 
 			return null;
 		});
@@ -5968,7 +6034,8 @@
 				responseMessage.error = null;
 				await tick();
 
-				await sendMessageSocket(
+				// Without a request nothing would finish this message again.
+				const sent = await sendMessageSocket(
 					model,
 					createMessagesList(history, responseMessage.id),
 					history,
@@ -5976,6 +6043,7 @@
 					_chatId,
 					{ continueResponse: true }
 				);
+				if (sent === false) responseMessage.done = true;
 			} else {
 				toast.error($i18n.t('Model not found'));
 			}
@@ -6055,6 +6123,7 @@
 						context?.machineId === $selectedMachineId ? context.currentDirectory : '',
 					system: $settings.system ?? undefined,
 					params: params,
+					memory_policy: memoryOverrides,
 					history: _history,
 					files: chatFiles,
 					messages: createMessagesList(_history, _history.currentId),
@@ -6129,6 +6198,64 @@
 		});
 	};
 
+	// Serialize saves per chat so an older request cannot overwrite a newer choice on the server.
+	const memoryPolicySaves = new Map<
+		string,
+		{ chain: Promise<void>; revision: number; confirmed: MemoryPolicyOverride }
+	>();
+	const waitForMemoryPolicySaves = async (id: string) => {
+		while (id) {
+			const pending = memoryPolicySaves.get(id)?.chain;
+			if (!pending) return;
+			await pending;
+			const current = memoryPolicySaves.get(id)?.chain;
+			if (!current || current === pending) return;
+		}
+	};
+	// Memory overrides apply from the next message. A chat that is not saved yet keeps them in memory.
+	const saveMemoryPolicy = async (overrides: MemoryPolicyOverride) => {
+		if (isShared) return;
+		const id = $chatId;
+		const previousOverrides = memoryOverrides;
+		memoryOverrides = overrides;
+		if (!id || $temporaryChat || isTemporaryChatId(id)) return;
+
+		let state = memoryPolicySaves.get(id);
+		if (!state) {
+			const persistedPolicy = chat?.id === id ? chat.chat?.memory_policy : undefined;
+			state = {
+				chain: Promise.resolve(),
+				revision: 0,
+				confirmed: normalizeMemoryPolicyOverride(persistedPolicy ?? previousOverrides)
+			};
+			memoryPolicySaves.set(id, state);
+		}
+		state.revision += 1;
+		const revision = state.revision;
+		const save = async () => {
+			const updated = await updateChatById(localStorage.token, id, {
+				memory_policy: overrides
+			}).catch((error) => {
+				toast.error(`${error}`);
+				return null;
+			});
+			if (updated) state.confirmed = overrides;
+			if ($chatId !== id) return;
+			if (updated && chat?.id === id) {
+				chat = { ...chat, chat: { ...chat.chat, memory_policy: state.confirmed } };
+			}
+			// A newer choice is already on screen, so only the latest request decides what is shown.
+			if (state.revision !== revision) return;
+			// A reload during the request may have put the stored, older policy on screen.
+			memoryOverrides = updated ? overrides : state.confirmed;
+		};
+		state.chain = state.chain.then(save, save);
+		const pending = state.chain;
+		await pending;
+		if (memoryPolicySaves.get(id) === state && state.chain === pending)
+			memoryPolicySaves.delete(id);
+	};
+
 	const saveControls = async (models: string[] | null = null) => {
 		if (isShared && !chat?.write_access) return;
 		if (!$chatId || $temporaryChat || chat?.id !== $chatId) return;
@@ -6187,7 +6314,9 @@
 		videoGenerationEnabled,
 		selectedVideoModelId,
 		webSearchEnabled,
-		codeInterpreterEnabled
+		codeInterpreterEnabled,
+		// A saved chat keeps its memory overrides on itself, not in its draft.
+		...(!$chatId || $temporaryChat ? { memoryOverrides } : {})
 	});
 
 	const getChatInputDraft = () => ({
@@ -6728,6 +6857,7 @@
 													? machineContext.currentDirectory
 													: '',
 											params: params,
+											memory_policy: memoryOverrides,
 											history: history,
 											messages: messages,
 											timestamp: Date.now()
@@ -6884,6 +7014,11 @@
 										bind:chatFiles
 										bind:params
 										onParamChange={saveParam}
+										{memoryPolicy}
+										{memoryOverrides}
+										memoryChatId={$chatId}
+										memoryDisabled={isShared}
+										onMemoryPolicyChange={saveMemoryPolicy}
 										bind:files
 										bind:prompt
 										bind:autoScroll
@@ -7016,6 +7151,11 @@
 										bind:chatFiles
 										bind:params
 										onParamChange={saveParam}
+										{memoryPolicy}
+										{memoryOverrides}
+										memoryChatId={$chatId}
+										memoryDisabled={isShared}
+										onMemoryPolicyChange={saveMemoryPolicy}
 										bind:files
 										bind:prompt
 										bind:autoScroll
@@ -7105,6 +7245,11 @@
 									bind:chatFiles
 									bind:params
 									onParamChange={saveParam}
+									{memoryPolicy}
+									{memoryOverrides}
+									memoryChatId={$chatId}
+									memoryDisabled={isShared}
+									onMemoryPolicyChange={saveMemoryPolicy}
 									bind:messageInput
 									bind:files
 									bind:prompt

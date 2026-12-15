@@ -43,6 +43,10 @@ const pypiDepends = {
 	'python-docx': ['lxml', 'typing-extensions']
 };
 
+// micropip gives up on the first dropped connection, so each package gets several attempts.
+const INSTALL_ATTEMPTS = 5;
+const RETRY_DELAY_MS = 2000;
+
 import { loadPyodide } from 'pyodide';
 import { setGlobalDispatcher, ProxyAgent } from 'undici';
 import { writeFile, readFile, copyFile, readdir, rmdir, access, mkdir, rm } from 'fs/promises';
@@ -112,14 +116,23 @@ async function downloadPackages() {
 		const micropip = pyodide.pyimport('micropip');
 		console.log('Downloading Pyodide packages:', packages);
 
-		try {
-			for (const pkg of packages) {
-				console.log(`Installing package: ${pkg}`);
-				await micropip.install(pkg);
+		for (const pkg of packages) {
+			console.log(`Installing package: ${pkg}`);
+			for (let attempt = 1; ; attempt++) {
+				try {
+					await micropip.install(pkg);
+					break;
+				} catch (err) {
+					if (attempt >= INSTALL_ATTEMPTS) {
+						console.error(`Package installation failed for ${pkg}:`, err);
+						return;
+					}
+					console.warn(
+						`Installing ${pkg} failed, retrying (${attempt} of ${INSTALL_ATTEMPTS - 1})...`
+					);
+					await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS * attempt));
+				}
 			}
-		} catch (err) {
-			console.error('Package installation failed:', err);
-			return;
 		}
 
 		console.log('Pyodide packages downloaded, freezing into lock file');
@@ -129,7 +142,9 @@ async function downloadPackages() {
 			await writeFile('static/pyodide/pyodide-lock.json', lockFile);
 		} catch (err) {
 			console.error('Failed to write lock file:', err);
+			return false;
 		}
+		return true;
 	} catch (err) {
 		console.error('Failed to load or install micropip:', err);
 	}
@@ -256,7 +271,9 @@ if (process.env.USE_SLIM === 'true') {
 	}
 	await writeFile(lockPath, JSON.stringify(lockData, null, 2));
 } else {
-	await downloadPackages();
+	if (!(await downloadPackages())) {
+		throw new Error('Pyodide packages could not be downloaded, see the errors logged above');
+	}
 	await copyPyodide();
 	await downloadPyPIWheels();
 	await verifyBundledWheels();

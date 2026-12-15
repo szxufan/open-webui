@@ -326,7 +326,7 @@ export const getNoteChatsById = async (token: string, id: string) => {
 	return res;
 };
 
-export const createNoteChatById = async (token: string, id: string) => {
+export const createNoteChatById = async (token: string, id: string, chat: object = {}) => {
 	let error = null;
 	const url = `${WEBUI_API_BASE_URL}/notes/${id}/chat`;
 
@@ -336,7 +336,8 @@ export const createNoteChatById = async (token: string, id: string) => {
 			Accept: 'application/json',
 			'Content-Type': 'application/json',
 			authorization: `Bearer ${token}`
-		}
+		},
+		body: JSON.stringify(chat)
 	})
 		.then(async (res) => {
 			if (!res.ok) throw await res.json();

@@ -15,6 +15,8 @@
 	export let memory = null;
 	/** The folder a new memory is added to; null adds it for every chat. @type {string | null} */
 	export let folderId = null;
+	/** The chat a new memory belongs to. @type {string | null} */
+	export let chatId = null;
 
 	const i18n = getContext('i18n');
 
@@ -36,7 +38,7 @@
 		const res = await (
 			edit
 				? updateMemoryById(localStorage.token, memory.id, content, type, path)
-				: addNewMemory(localStorage.token, content, type, path, folderId)
+				: addNewMemory(localStorage.token, content, type, path, folderId, chatId)
 		).catch((error) => {
 			toast.error(`${error}`);
 			return null;

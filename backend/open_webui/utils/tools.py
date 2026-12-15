@@ -107,6 +107,7 @@ from open_webui.tools.visualizations import DEFAULT_VISUALIZATION_PROMPT_TEMPLAT
 from open_webui.utils.access_control import get_permissions, has_access, has_connection_access
 from open_webui.utils.access_control.files import has_access_to_file
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
+from open_webui.utils.memory import resolve_memory_policy
 from open_webui.utils.headers import (
     bearer_auth_header,
     get_custom_headers,
@@ -873,8 +874,23 @@ async def get_builtin_tools(
                 ]
             )
 
-    # Chats tools - search chat history
-    if is_builtin_tool_enabled('chats'):
+    # The chat's memory policy gates both its memory tools and the history it may search.
+    memory_policy = (
+        await resolve_memory_policy(UserModel(**user), metadata)
+        if isinstance(user, dict)
+        and user.get('id')
+        and config.get('memories.enable')
+        and (is_builtin_tool_enabled('chats') or is_builtin_tool_enabled('memory'))
+        else None
+    )
+
+    # Chats tools - search chat history, only across the sources this chat's memory policy opens
+    if (
+        is_builtin_tool_enabled('chats')
+        and memory_policy is not None
+        and memory_policy.cross_chat
+        and await has_user_permission('memories')
+    ):
         builtin_functions.extend([search_chats, view_chat])
 
     # Users tools - search the user directory (e.g. to resolve @mentions)
@@ -897,6 +913,8 @@ async def get_builtin_tools(
         is_builtin_tool_enabled('memory')
         and config.get('memories.enable')
         and features.get('memory')
+        and memory_policy is not None
+        and memory_policy.enabled
         and get_model_capability('memory')
         and await has_user_permission('memories')
     ):

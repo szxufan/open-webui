@@ -809,16 +809,18 @@ ${content}
 		noteChatExpanded = true;
 	};
 
-	const createNoteChatOnFirstMessage = async () => {
+	const createNoteChatOnFirstMessage = async (chatInput: object = {}) => {
 		if (!note?.id || noteChatCreating) return null;
 
 		noteChatCreating = true;
 		try {
-			const chat = await createNoteChatById(localStorage.token, note.id).catch((error) => {
-				console.error('[note-chat] create failed', { noteId: note?.id, error });
-				toast.error(`${error}`);
-				return null;
-			});
+			const chat = await createNoteChatById(localStorage.token, note.id, chatInput).catch(
+				(error) => {
+					console.error('[note-chat] create failed', { noteId: note?.id, error });
+					toast.error(`${error}`);
+					return null;
+				}
+			);
 			const chats = chat
 				? await getNoteChatsById(localStorage.token, note.id).catch((error) => {
 						console.error('[note-chat] history failed', { noteId: note?.id, error });

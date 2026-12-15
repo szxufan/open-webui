@@ -2064,6 +2064,15 @@ class ChatTable:
         except Exception:
             return False
 
+    async def chat_exists(self, id: str, db: AsyncSession | None = None) -> bool:
+        """
+        Lightweight existence check for a chat row. Unlike the other lookups, a failed query raises
+        instead of reading as absent: callers purge a chat's memories once it looks deleted.
+        """
+        async with get_async_db_context(db) as session:
+            result = await session.execute(select(exists().where(Chat.id == id)))
+            return result.scalar()
+
     async def get_chat_folder_id(self, id: str, user_id: str, db: AsyncSession | None = None) -> str | None:
         """
         Fetch only the folder_id column for a chat, without loading the full
@@ -2074,6 +2083,22 @@ class ChatTable:
                 result = await session.execute(select(Chat.folder_id).filter_by(id=id, user_id=user_id))
                 row = result.first()
                 return row[0] if row else None
+        except Exception:
+            return None
+
+    async def get_chat_memory_policy(
+        self, id: str, user_id: str | None = None, db: AsyncSession | None = None
+    ) -> dict | None:
+        """The memory policy stored on a chat, without loading its history. None when absent or not the user's."""
+        try:
+            async with get_async_db_context(db) as session:
+                stmt = select(Chat.chat).filter_by(id=id)
+                if user_id is not None:
+                    stmt = stmt.filter_by(user_id=user_id)
+                row = (await session.execute(stmt)).first()
+                chat = row[0] if row else None
+                policy = chat.get('memory_policy') if isinstance(chat, dict) else None
+                return policy if isinstance(policy, dict) else None
         except Exception:
             return None
 
@@ -2964,7 +2989,9 @@ class ChatTable:
                 await session.commit()
                 await emit_changes(recipients)
 
-                return True and await self.delete_shared_chat_by_chat_id(id, db=session)
+                # The chat row is already deleted; secondary share cleanup must not change that result.
+                await self.delete_shared_chat_by_chat_id(id, db=session)
+                return True
         except Exception:
             return False
 
@@ -2986,7 +3013,9 @@ class ChatTable:
                 await session.commit()
                 await emit_changes(recipients)
 
-                return True and await self.delete_shared_chat_by_chat_id(id, db=session)
+                # The chat row is already deleted; secondary share cleanup must not change that result.
+                await self.delete_shared_chat_by_chat_id(id, db=session)
+                return True
         except Exception:
             return False
 

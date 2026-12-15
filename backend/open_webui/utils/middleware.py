@@ -113,9 +113,11 @@ from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.mcp.apps import MCPAppResult
 from open_webui.utils.memory import (
     add_memory_context,
-    get_memory_folder,
+    has_recall_results,
     memory_context_enabled,
+    prune_recall_results,
     recall_memories,
+    resolve_memory_policy,
     review_memory_after_turn,
 )
 from open_webui.utils.misc import (
@@ -2520,6 +2522,13 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     compaction_messages = None
     context_summary = None
+    # Remove disabled recalls before compaction, filters, pipelines, or either tool path can replay them.
+    # This also covers direct API and continuation requests without a user_message_id. Resolving the policy costs
+    # a few queries, so it waits for a message that holds a recall.
+    memory_policy = None
+    if has_recall_results(form_data.get('messages', [])):
+        memory_policy = await resolve_memory_policy(user, metadata)
+        form_data['messages'] = prune_recall_results(form_data['messages'], memory_policy)
     if (is_saved_chat_id(chat_id) or is_temporary_chat_id(chat_id)) and user_message_id:
         system_message = get_system_message(form_data.get('messages', []))
         chat_system_prompt = get_content_from_message(system_message) if system_message else ''
@@ -2722,10 +2731,10 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     form_data['messages'],
                 )
 
-        if not use_builtin_tools and await memory_context_enabled(user, features):
-            form_data = await add_memory_context(
-                request, form_data, user, model, folder=await get_memory_folder(user, metadata)
-            )
+        if not use_builtin_tools and features.get('memory'):
+            memory_policy = memory_policy or await resolve_memory_policy(user, metadata)
+            if await memory_context_enabled(user, features, memory_policy):
+                form_data = await add_memory_context(request, form_data, user, model, policy=memory_policy)
 
         if 'web_search' in features and features['web_search'] and await Config.get('web.search.enable'):
             # features is client-supplied; re-check the permission the native FC path enforces.
@@ -3373,10 +3382,14 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     metadata['context_summary'] = context_summary
 
     # Added after compaction: it can summarize away the copy the model had, and it should not summarize this turn's.
-    if use_builtin_tools and not metadata.get('assistant_message_id') and await memory_context_enabled(user, features):
-        initial_output.extend(
-            await preload_memory(request, form_data['messages'], user, model, await get_memory_folder(user, metadata))
-        )
+    if use_builtin_tools:
+        # Earlier recalls stay saved, but ones naming a source this chat can no longer use are not replayed.
+        if memory_policy is None and (features.get('memory') or has_recall_results(form_data['messages'])):
+            memory_policy = await resolve_memory_policy(user, metadata)
+        if memory_policy is not None:
+            form_data['messages'] = prune_recall_results(form_data['messages'], memory_policy)
+        if not metadata.get('assistant_message_id') and await memory_context_enabled(user, features, memory_policy):
+            initial_output.extend(await preload_memory(request, form_data['messages'], user, model, memory_policy))
     for name, manifest in manifests.items():
         if get_last_tool_result(form_data['messages'], name) != manifest:
             initial_output.extend(hidden_tool_result(name, manifest))
@@ -3408,14 +3421,14 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     return form_data, metadata, events, False
 
 
-async def preload_memory(request, messages: list[dict], user, model: dict, folder=None) -> list[dict]:
+async def preload_memory(request, messages: list[dict], user, model: dict, policy=None) -> list[dict]:
     """Keep automatic recall in ordinary tool history so later turns replay it unchanged.
 
     Memories whose line is still in an earlier recall are left out, so each is sent again only once
     it changes, was cut off by the character limit, or its earlier copy was compacted away.
     """
     sent = ''.join(f'{result}\n' for result in get_tool_results(messages, 'recall_memories'))
-    result = await recall_memories(request, messages, user, model, sent=sent, folder=folder)
+    result = await recall_memories(request, messages, user, model, sent=sent, policy=policy)
     return hidden_tool_result('recall_memories', result) if result else []
 
 

@@ -720,8 +720,8 @@
 					console.log(`Audio for "${content}" not yet available in the cache, re-queued...`);
 					await new Promise((resolve) => setTimeout(resolve, 200)); // Wait before retrying to reduce tight loop
 				}
-			} else if (finishedMessages[id] && messages[id] && messages[id].length === 0) {
-				// If the message is finished and there are no more messages to process, break the loop
+			} else if (finishedMessages[id] && !messages[id]?.length) {
+				// Finished with nothing left to play, whether or not any content arrived for it
 				assistantSpeaking = false;
 				break;
 			} else {

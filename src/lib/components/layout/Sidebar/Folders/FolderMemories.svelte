@@ -4,11 +4,12 @@
 	import type { i18n as I18n } from 'i18next';
 	import { toast } from 'svelte-sonner';
 
-	import { config, settings } from '$lib/stores';
+	import { config, folders } from '$lib/stores';
 	import { deleteMemoryById, getMemories } from '$lib/apis/memories';
 	import { updateFolderById } from '$lib/apis/folders';
+	import { updateFolderDetails } from '$lib/stores/folderStates';
 	import { withListFocus } from '$lib/utils/listFocus';
-	import SettingsSelect from '$lib/components/common/SettingsSelect.svelte';
+	import Switch from '$lib/components/common/Switch.svelte';
 	import UserSettingRow from '$lib/components/chat/Settings/UserSettingRow.svelte';
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
@@ -20,19 +21,34 @@
 
 	export let folder: {
 		id: string;
-		data?: { memory?: string | null; [key: string]: unknown } | null;
+		data?: {
+			memory?: string | null;
+			memory_policy?: { default_enabled?: boolean } | null;
+			[key: string]: unknown;
+		} | null;
 	};
 
-	let memoryMode = folder.data?.memory ?? '';
+	// Whether chats here use this folder's memories unless they say otherwise.
+	let useByDefault = folder.data?.memory_policy?.default_enabled === true;
 
-	const saveMemoryMode = async () => {
+	const saveMemoryPolicy = async () => {
+		const memory_policy = { default_enabled: useByDefault };
 		const updated = await updateFolderById(localStorage.token, folder.id, {
-			data: { memory: memoryMode || null }
+			data: { memory_policy }
 		}).catch((error) => {
 			toast.error(`${error}`);
 			return null;
 		});
-		if (updated) folder.data = { ...folder.data, memory: memoryMode || null };
+		if (updated) {
+			folder.data = { ...folder.data, memory_policy };
+			updateFolderDetails(folder.id, { data: updated.data ?? folder.data });
+			// The list store is created without a type; the sidebar keeps plain folder objects in it.
+			(folders as Writable<any[]>).update((list) =>
+				list.map((item) =>
+					item.id === folder.id ? { ...item, data: { ...item.data, ...updated.data } } : item
+				)
+			);
+		}
 	};
 
 	type Memory = {
@@ -72,24 +88,14 @@
 
 <UserSettingSection first className="pt-2">
 	<UserSettingRow
-		label={$i18n.t('Memory')}
-		description={memoryMode === 'folder'
-			? $i18n.t('Chats in this folder use only this folder’s memories.')
-			: $i18n.t('Chats in this folder use this folder’s memories and your account memories.')}
+		label={$i18n.t('folder.memory.defaultEnabled.label')}
+		description={$i18n.t('folder.memory.defaultEnabled.description')}
 		let:labelId
 	>
-		<SettingsSelect
-			id={`${labelId}-control`}
-			aria-labelledby={labelId}
-			bind:value={memoryMode}
-			on:change={saveMemoryMode}
-		>
-			<option value="">{$i18n.t('Default')}</option>
-			<option value="folder">{$i18n.t('Folder only')}</option>
-		</SettingsSelect>
+		<Switch ariaLabelledbyId={labelId} bind:state={useByDefault} on:change={saveMemoryPolicy} />
 	</UserSettingRow>
 
-	{#if !($settings?.memory ?? $config?.features?.enable_memories ?? false)}
+	{#if !($config?.features?.enable_memories ?? false)}
 		<p class="text-[0.6875rem] text-base-400 dark:text-base-600">
 			{$i18n.t('Memory is turned off in your Personalization settings.')}
 		</p>

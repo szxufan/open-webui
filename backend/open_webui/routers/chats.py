@@ -61,6 +61,7 @@ from open_webui.utils.chat_fork import build_fork_history
 from open_webui.utils.context_compaction import compact_chat_branch, get_chat_context_usage
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_message_list
+from open_webui.utils.memory import purge_chat_memories, without_chat_memory
 from open_webui.utils.models import get_all_models
 from open_webui.utils.tool_permissions import DEFAULT_TOOL_PERMISSIONS_AUTO_PROMPT, get_tool_permissions_auto_config
 from open_webui.utils.tool_search import DEFAULT_TOOL_SEARCH_DECISIONS_PROMPT, validate_decisions_config
@@ -205,6 +206,7 @@ async def shared_chat_response(chat, user=None, db=None):
         data['variables'] = {}
         for key in ('params', 'tool_servers', 'tool_ids', 'filter_ids', 'variables'):
             data['chat'].pop(key, None)
+        data['chat'] = without_chat_memory(data['chat'])
         if data['chat'].get('files'):
             # The owner set these, but replies open them with the replier's access.
             owner = await Users.get_user_by_id(chat.user_id, db=db)
@@ -870,6 +872,7 @@ async def delete_all_user_chats(
         # Delete first so stopped sub-agents have no chat to report back to.
         for chat_id in chat_ids:
             await stop_item_runs(request.app.state.redis, chat_id)
+        await purge_chat_memories(chat_ids)
 
         await publish_event(
             request,
@@ -1974,12 +1977,16 @@ async def delete_chat_by_id(
     else:
         result = await Chats.delete_chat_by_id_and_user_id(id, user.id, db=db)
 
-    # Cascade to internal child chats spawned from this one.
-    for child_id in await Chats.get_internal_chat_ids_by_parent_id(id, chat.user_id):
-        await stop_item_runs(request.app.state.redis, child_id)
-        await Chats.delete_chat_by_id_and_user_id(child_id, chat.user_id)
-
     if result:
+        # Purge memories only for chats whose deletion succeeded; a failed delete must leave them intact.
+        deleted_ids = [id]
+        child_ids = await Chats.get_internal_chat_ids_by_parent_id(id, chat.user_id)
+        for child_id in child_ids:
+            await stop_item_runs(request.app.state.redis, child_id)
+            if await Chats.delete_chat_by_id_and_user_id(child_id, chat.user_id):
+                deleted_ids.append(child_id)
+        await purge_chat_memories(deleted_ids)
+
         await publish_event(
             request,
             EVENTS.CHAT_DELETED,
@@ -2121,6 +2128,8 @@ async def fork_chat_by_id(
                 message['user_id'] = user.id
                 if message.get('role') == 'user':
                     message['user'] = {'id': user.id, 'name': user.name}
+    # A fork is a new chat: it starts on the default memory sources without the original's chat-only recalls.
+    updated_chat = without_chat_memory(updated_chat)
     # A chat read through its share link carries its tags in meta; they are copied as links below.
     meta = {
         **({key: value for key, value in (chat.meta or {}).items() if key != 'tags'} if is_owner else {}),
@@ -2179,12 +2188,14 @@ async def clone_chat_by_id(
 
     chat = await Chats.get_chat_by_id_and_user_id(id, user.id, db=db)
     if chat:
-        updated_chat = {
-            **chat.chat,
-            'originalChatId': chat.id,
-            'branchPointMessageId': chat.chat['history']['currentId'],
-            'title': form_data.title if form_data.title else f'Clone of {chat.title}',
-        }
+        updated_chat = without_chat_memory(
+            {
+                **chat.chat,
+                'originalChatId': chat.id,
+                'branchPointMessageId': chat.chat['history']['currentId'],
+                'title': form_data.title if form_data.title else f'Clone of {chat.title}',
+            }
+        )
 
         chats = await Chats.import_chats(
             user.id,
@@ -2269,6 +2280,7 @@ async def clone_shared_chat_by_id(
         'branchPointMessageId': chat.chat['history']['currentId'],
         'title': f'Clone of {chat.title}',
     }
+    updated_chat = without_chat_memory(updated_chat)
     messages = list((updated_chat.get('history', {}).get('messages') or {}).values())
     messages.extend(updated_chat.get('messages') or [])
     for message in messages:

@@ -1,13 +1,17 @@
 <script lang="ts">
 	import { createEventDispatcher, getContext } from 'svelte';
+	import type { Writable } from 'svelte/store';
+	import type { i18n as I18n } from 'i18next';
 	const dispatch = createEventDispatcher();
-	const i18n = getContext('i18n');
+	const i18n = getContext<Writable<I18n>>('i18n');
 
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import AdvancedParams from '../Settings/Advanced/AdvancedParams.svelte';
 	import Valves from '$lib/components/chat/Controls/Valves.svelte';
 	import FileItem from '$lib/components/common/FileItem.svelte';
 	import Collapsible from '$lib/components/common/Collapsible.svelte';
+	import ChatMemory from './ChatMemory.svelte';
+	import type { MemoryPolicyOverride, ResolvedMemoryPolicy } from '$lib/utils/memory';
 
 	import { config, user, settings } from '$lib/stores';
 	export let models = [];
@@ -15,6 +19,14 @@
 	export let params: Record<string, any> = {};
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
 	export let embed = false;
+	// This chat's memory sources; kept apart from the model parameters below.
+	export let memoryPolicy: ResolvedMemoryPolicy | null = null;
+	export let memoryOverrides: MemoryPolicyOverride = {};
+	export let memoryChatId: string | null = null;
+	export let memoryDisabled = false;
+	export let onMemoryPolicyChange: (
+		overrides: MemoryPolicyOverride
+	) => void | Promise<void> = () => {};
 
 	// Persist collapsible section open/close state
 	const getOpen = (key: string, fallback = true): boolean => {
@@ -29,6 +41,7 @@
 	let showValves = getOpen('valves', false);
 	let showSystemPrompt = getOpen('systemPrompt');
 	let showAdvancedParams = false;
+	let showMemory = getOpen('memory', true);
 
 	const compactSectionButtonClass =
 		'w-full py-1 text-xs font-normal text-base-500 hover:text-base-900 dark:text-base-400 dark:hover:text-base-100 transition cursor-pointer select-none';
@@ -154,6 +167,30 @@
 					</div>
 				</Collapsible>
 			{/if}
+		</div>
+	{/if}
+
+	<!-- Memory is a per-chat setting of its own, not an advanced model parameter. -->
+	{#if memoryPolicy && $config?.features?.enable_memories && ($user?.role === 'admin' || ($user?.permissions?.features?.memories ?? true))}
+		<div class="space-y-1 py-0.5 px-0.5 text-sm">
+			<Collapsible
+				title={$i18n.t('Memory')}
+				bind:open={showMemory}
+				onChange={setOpen('memory')}
+				buttonClassName={compactSectionButtonClass}
+				chevronClassName="size-2.5"
+				chevronStrokeWidth="2"
+			>
+				<div class="pt-1 pb-1" slot="content">
+					<ChatMemory
+						policy={memoryPolicy}
+						overrides={memoryOverrides}
+						chatId={memoryChatId}
+						disabled={memoryDisabled}
+						onChange={onMemoryPolicyChange}
+					/>
+				</div>
+			</Collapsible>
 		</div>
 	{/if}
 </div>

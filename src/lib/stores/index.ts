@@ -362,6 +362,8 @@ type Settings = {
 	userLocation?: any;
 	webSearch?: any;
 	memory?: boolean;
+	/** Defaults for new chats: which memory sources are on and where new memories go. */
+	memory_policy?: { account?: boolean | null; chat?: boolean | null; write_target?: string | null };
 	autoTags?: boolean;
 	autoFollowUps?: boolean;
 	splitLargeChunks?(body: any, splitLargeChunks: any): unknown;

@@ -33,7 +33,8 @@ export const addNewMemory = async (
 	content: string,
 	type = 'user',
 	path = '',
-	folderId: string | null = null
+	folderId: string | null = null,
+	chatId: string | null = null
 ) => {
 	let error = null;
 
@@ -48,7 +49,8 @@ export const addNewMemory = async (
 			content: content,
 			type,
 			path,
-			folder_id: folderId
+			folder_id: folderId,
+			chat_id: chatId
 		})
 	})
 		.then(async (res) => {

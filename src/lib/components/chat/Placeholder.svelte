@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { MachineContext } from '$lib/types';
 	import type { FolderSection } from '$lib/utils/folders';
+	import type { MemoryPolicyOverride, ResolvedMemoryPolicy } from '$lib/utils/memory';
 	import type { Writable } from 'svelte/store';
 	import { toast } from 'svelte-sonner';
 	import { marked } from 'marked';
@@ -57,6 +58,13 @@
 	export let chatFiles: any[] = [];
 	export let params: Record<string, any> = {};
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
+	export let memoryPolicy: ResolvedMemoryPolicy | null = null;
+	export let memoryOverrides: MemoryPolicyOverride = {};
+	export let memoryChatId: string | null = null;
+	export let memoryDisabled = false;
+	export let onMemoryPolicyChange: (
+		overrides: MemoryPolicyOverride
+	) => void | Promise<void> = () => {};
 
 	export let history;
 	export let chatId = '';
@@ -186,6 +194,11 @@
 		bind:chatFiles
 		bind:params
 		{onParamChange}
+		{memoryPolicy}
+		{memoryOverrides}
+		{memoryChatId}
+		{memoryDisabled}
+		{onMemoryPolicyChange}
 		bind:files
 		bind:prompt
 		bind:autoScroll

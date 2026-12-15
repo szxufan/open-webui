@@ -3,6 +3,7 @@
 	import type { MachineContext } from '$lib/types';
 	import { estimateRequestTokens, getContextBreakdown } from '$lib/utils/contextUsage';
 	import { resolveLocalizedFunction } from '$lib/utils/localizedContent';
+	import type { MemoryPolicyOverride, ResolvedMemoryPolicy } from '$lib/utils/memory';
 	import { functions as localizedFunctions } from '$lib/stores';
 	import DOMPurify from 'dompurify';
 	import { toast } from 'svelte-sonner';
@@ -189,6 +190,14 @@
 	export let chatFiles: any[] = [];
 	export let params: Record<string, any> = {};
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
+	export let memoryPolicy: ResolvedMemoryPolicy | null = null;
+	export let memoryOverrides: MemoryPolicyOverride = {};
+	/** The chat whose memory is configured, when it differs from this input's session id. */
+	export let memoryChatId: string | null = null;
+	export let memoryDisabled = false;
+	export let onMemoryPolicyChange: (
+		overrides: MemoryPolicyOverride
+	) => void | Promise<void> = () => {};
 
 	let selectedModelIds = [];
 	$: selectedModelIds = atSelectedModel !== undefined ? [atSelectedModel.id] : selectedModels;
@@ -3023,6 +3032,11 @@
 										bind:chatFiles
 										bind:params
 										{onParamChange}
+										{memoryPolicy}
+										{memoryOverrides}
+										memoryChatId={memoryChatId || chatId || null}
+										{memoryDisabled}
+										{onMemoryPolicyChange}
 									/>
 
 									{#if isActive && (history.messages[history.currentId]?.user_id ?? $_user?.id) === $_user?.id && prompt === '' && files.length === 0}

@@ -49,6 +49,7 @@ from open_webui.utils.access_control.files import (
 )
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.machines import machine_id_of
+from open_webui.utils.memory import purge_chat_memories
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1167,14 +1168,21 @@ async def delete_folder_by_id(
                         for chat_id in list(chat_ids):
                             chat_ids += await Chats.get_internal_chat_ids_by_parent_id(chat_id, folder_owner_id)
                         # Delete first so stopped sub-agents have no chat to report back to.
-                        await Chats.delete_chats_by_user_id_and_folder_id(folder_owner_id, folder_id, db=db)
+                        chats_deleted = await Chats.delete_chats_by_user_id_and_folder_id(
+                            folder_owner_id, folder_id, db=db
+                        )
+                        if not chats_deleted:
+                            chat_ids = []
                         for chat_id in chat_ids:
                             await stop_item_runs(request.app.state.redis, chat_id)
                         for note in await Notes.get_notes_by_folder_id_and_user_id(folder_id, folder_owner_id, db=db):
                             await Notes.delete_note_by_id(note.id, db=db)
-                            for chat_id in await Chats.get_internal_chat_ids_by_note_id(note.id, db=db):
-                                await Chats.delete_chat_by_id(chat_id, db=db)
+                            for note_chat_id in await Chats.get_internal_chat_ids_by_note_id(note.id, db=db):
+                                if await Chats.delete_chat_by_id(note_chat_id, db=db):
+                                    chat_ids.append(note_chat_id)
                             await close_note(note)
+                        # Each deleted chat's own memories go with it.
+                        await purge_chat_memories(chat_ids)
 
                     await Chats.move_chats_by_folder_id(folder_id, None, db=db)
                     await Notes.move_notes_by_folder_id(folder_id, None, db=db)

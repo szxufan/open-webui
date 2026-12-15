@@ -260,6 +260,7 @@ from open_webui.utils.chat_id import (
 from open_webui.utils.chat_variables import (
     normalize_chat_variables,
 )
+from open_webui.utils.memory import normalize_memory_policy
 from open_webui.utils.embeddings import generate_embeddings
 from open_webui.utils.headers import get_headers_and_cookies
 from open_webui.utils.images.connections import migrate_legacy_image_config
@@ -1298,6 +1299,8 @@ async def chat_completion(
             'session_id': form_data.pop('session_id', None),
             'automation_id': automation_id,
             'folder_id': form_data.pop('folder_id', None),
+            # A new chat's memory sources; saved chats use the policy stored on them.
+            'memory_policy': form_data.pop('memory_policy', None),
             'filter_ids': form_data.pop('filter_ids', []),
             'tool_ids': form_data.get('tool_ids', None),
             'files': form_data.get('files', None),
@@ -1483,6 +1486,12 @@ async def chat_completion(
                                 'files': metadata.get('files') or [],
                                 'tags': [],
                                 'timestamp': int(time.time() * 1000),
+                                # The first turn's memory sources, kept the way the chat settings saved ones are.
+                                **(
+                                    {'memory_policy': normalize_memory_policy(metadata['memory_policy'])}
+                                    if metadata.get('memory_policy')
+                                    else {}
+                                ),
                             },
                             variables=chat_variables,
                             folder_id=metadata.get('folder_id'),
