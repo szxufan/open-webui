@@ -22,12 +22,28 @@ def get_ask_user_tool_calls(tool_calls: list[dict]) -> tuple[list[dict], str | N
     return ask_user_calls, None
 
 
+def _question_id(question: dict, index: int, taken: set) -> str:
+    """The id the model supplied, else question_N by position, skipping any id already in use."""
+    question_id = str(question.get('id') or '').strip()[:64]
+    if question_id:
+        return question_id
+    number = index + 1
+    while f'question_{number}' in taken:
+        number += 1
+    return f'question_{number}'
+
+
 def normalize_ask_user_request(arguments: dict) -> dict:
     questions = arguments.get('questions')
     if not isinstance(questions, list):
         raise ValueError('ask_user questions must be an array of question objects.')
     if not 1 <= len(questions) <= 3:
         raise ValueError('ask_user requires 1-3 questions.')
+
+    # A generated id must not shadow one the model gave a different question.
+    declared_ids = {
+        str(question.get('id') or '').strip()[:64] for question in questions if isinstance(question, dict)
+    } - {''}
 
     normalized_questions = []
     seen_ids = set()
@@ -36,9 +52,7 @@ def normalize_ask_user_request(arguments: dict) -> dict:
         if not isinstance(question, dict):
             raise ValueError('Each question must be an object.')
 
-        question_id = str(question.get('id') or '').strip()[:64]
-        if not question_id:
-            raise ValueError('Each question requires a non-empty id.')
+        question_id = _question_id(question, index, declared_ids | seen_ids)
         if question_id in seen_ids:
             raise ValueError(f'Duplicate question id: {question_id}')
         seen_ids.add(question_id)

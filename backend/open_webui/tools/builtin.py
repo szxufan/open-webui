@@ -15,6 +15,7 @@ from typing import Any, Literal, Optional, Union
 from urllib.parse import quote, unquote
 
 from fastapi import HTTPException, Request
+from pydantic import BaseModel, Field
 
 from open_webui.models.automations import AutomationSchedule
 from open_webui.utils.machines import is_machine_ref, machine_id_of, strip_machine_prefix
@@ -68,6 +69,7 @@ from open_webui.tools.visualizations import render_visualization  # noqa: F401 â
 from open_webui.tools.knowledge_fs import kb_exec  # noqa: F401 â€” re-exported
 from open_webui.utils.access_control.files import has_access_to_note_files
 from open_webui.utils.access_control.notes import has_note_access
+from open_webui.utils.ask_user import normalize_ask_user_request
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.memory import get_chat_search_condition
@@ -521,8 +523,29 @@ async def generate_video(
 # User input tools
 
 
+class AskUserOption(BaseModel):
+    label: str = Field(..., max_length=80, description='Short option text shown as a button.')
+    description: str = Field(..., max_length=240, description='What choosing this option means.')
+
+
+class AskUserQuestion(BaseModel):
+    id: str | None = Field(
+        None,
+        max_length=64,
+        description='Key the answer comes back under. Defaults to question_N by position when omitted.',
+    )
+    header: str | None = Field(None, max_length=48, description='Very short label shown above the question.')
+    question: str = Field(..., max_length=500, description="The question, asked in the user's language.")
+    options: list[AskUserOption] = Field(
+        ..., min_length=2, max_length=3, description='Ordered with the option you recommend first.'
+    )
+    allow_other: bool | None = Field(
+        None, description='Whether this question takes a free-form answer instead of the options.'
+    )
+
+
 async def ask_user(
-    questions: list[dict],
+    questions: list[AskUserQuestion],
     allow_other: bool = True,
     timeout_ms: int = 120_000,
     __event_call__: callable = None,
@@ -531,68 +554,21 @@ async def ask_user(
     Ask the user clarifying questions before continuing.
     Use this when the next step depends on user intent, preference, or a tradeoff that cannot be inferred safely.
 
-    :param questions: 1-3 question objects, each with id, header, question, and 2-3 options. Each option needs label and description.
+    Example:
+    {"questions": [{"id": "tone", "header": "Tone", "question": "Which tone should the reply use?",
+    "options": [{"label": "Formal", "description": "Best for official documents"},
+    {"label": "Casual", "description": "Best for chatting with friends"}]}]}
+
+    :param questions: 1-3 question objects, each with a question and 2-3 options, plus an optional id and header.
         List the option you recommend first; the UI labels the first option Recommended.
     :param allow_other: Whether users may enter a free-form answer instead of choosing one of the options
     :param timeout_ms: How long the browser should keep the prompt open before cancelling it
     :return: JSON with status and answers keyed by question id
     """
     try:
-        if not isinstance(questions, list):
-            raise ValueError('ask_user questions must be an array of question objects.')
-        if not 1 <= len(questions) <= 3:
-            raise ValueError('ask_user requires 1-3 questions.')
-
-        normalized_questions = []
-        seen_ids = set()
-        for index, question in enumerate(questions):
-            if not isinstance(question, dict):
-                raise ValueError('Each question must be an object.')
-
-            question_id = str(question.get('id') or '').strip()[:64]
-            if not question_id:
-                raise ValueError('Each question requires a non-empty id.')
-            if question_id in seen_ids:
-                raise ValueError(f'Duplicate question id: {question_id}')
-            seen_ids.add(question_id)
-
-            options = question.get('options')
-            if not isinstance(options, list) or not 2 <= len(options) <= 3:
-                raise ValueError('Each question requires 2-3 options.')
-
-            normalized_options = []
-            for option in options:
-                if not isinstance(option, dict):
-                    raise ValueError('Each option must be an object.')
-
-                label = str(option.get('label') or '').strip()[:80]
-                description = str(option.get('description') or '').strip()[:240]
-                if not label or not description:
-                    raise ValueError('Each option requires a label and description.')
-
-                normalized_options.append(
-                    {
-                        'label': label,
-                        'description': description,
-                    }
-                )
-
-            question_text = str(question.get('question') or '').strip()[:500]
-            if not question_text:
-                raise ValueError('Each question requires question text.')
-
-            normalized_questions.append(
-                {
-                    'id': question_id,
-                    'header': str(question.get('header') or '').strip()[:48] or f'Question {index + 1}',
-                    'question': question_text,
-                    'options': normalized_options,
-                    'allow_other': bool(question.get('allow_other', allow_other)),
-                }
-            )
-
-        if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or not 60_000 <= timeout_ms <= 240_000:
-            timeout_ms = 120_000
+        prompt = normalize_ask_user_request(
+            {'questions': questions, 'allow_other': allow_other, 'timeout_ms': timeout_ms}
+        )
 
         if __event_call__ is None:
             return JSONCodec.dumps(
@@ -603,16 +579,7 @@ async def ask_user(
                 ensure_ascii=False,
             )
 
-        output = await __event_call__(
-            {
-                'type': 'request:user_input',
-                'data': {
-                    'questions': normalized_questions,
-                    'allow_other': allow_other,
-                    'timeout_ms': timeout_ms,
-                },
-            }
-        )
+        output = await __event_call__({'type': 'request:user_input', 'data': prompt})
 
         if not isinstance(output, dict):
             return JSONCodec.dumps({'status': 'error', 'error': 'Invalid user input response.'}, ensure_ascii=False)
