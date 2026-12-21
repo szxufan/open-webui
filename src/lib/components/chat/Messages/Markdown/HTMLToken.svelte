@@ -14,7 +14,13 @@
 
 	let html: string | null = null;
 
-	$: text = token.type === 'html' ? token?.text : null;
+	// HTML comments are invisible markup, so drop them instead of printing them as text.
+	const stripHtmlComments = (value: string) => {
+		const stripped = value.replace(/<!--(?:(?!<!--|-->)[\s\S])*?(?:-->|$)/g, '');
+		return stripped.trim() ? stripped : '';
+	};
+
+	$: text = token.type === 'html' ? stripHtmlComments(token?.text ?? '') : '';
 	$: html = text ? DOMPurify.sanitize(text) : null;
 </script>
 
@@ -36,7 +42,7 @@
 				allowfullscreen
 			></video>
 		{:else}
-			{token.text}
+			{text}
 		{/if}
 	{:else if html && html.includes('<audio')}
 		{@const audio = html.match(/<audio[^>]*>([\s\S]*?)<\/audio>/)}
@@ -50,10 +56,10 @@
 				controls
 			></audio>
 		{:else}
-			{token.text}
+			{text}
 		{/if}
-	{:else if token.text && token.text.match(/<iframe\s+[^>]*src="https:\/\/www\.youtube\.com\/embed\/([a-zA-Z0-9_-]{11})(?:\?[^"]*)?"[^>]*><\/iframe>/)}
-		{@const match = token.text.match(
+	{:else if text && text.match(/<iframe\s+[^>]*src="https:\/\/www\.youtube\.com\/embed\/([a-zA-Z0-9_-]{11})(?:\?[^"]*)?"[^>]*><\/iframe>/)}
+		{@const match = text.match(
 			/<iframe\s+[^>]*src="https:\/\/www\.youtube\.com\/embed\/([a-zA-Z0-9_-]{11})(?:\?[^"]*)?"[^>]*><\/iframe>/
 		)}
 		{@const ytId = match && match[1]}
@@ -69,8 +75,8 @@
 			>
 			</iframe>
 		{/if}
-	{:else if token.text && token.text.includes('<iframe')}
-		{@const match = token.text.match(/<iframe\s+[^>]*src="([^"]+)"[^>]*><\/iframe>/)}
+	{:else if text && text.includes('<iframe')}
+		{@const match = text.match(/<iframe\s+[^>]*src="([^"]+)"[^>]*><\/iframe>/)}
 		{@const iframeSrc = match && match[1]}
 		{#if iframeSrc}
 			<iframe
@@ -87,10 +93,10 @@
 				}}
 			></iframe>
 		{:else}
-			{token.text}
+			{text}
 		{/if}
-	{:else if token.text && token.text.includes('<status')}
-		{@const match = token.text.match(/<status title="([^"]+)" done="(true|false)" ?\/?>/)}
+	{:else if text && text.includes('<status')}
+		{@const match = text.match(/<status title="([^"]+)" done="(true|false)" ?\/?>/)}
 		{@const statusTitle = match && match[1]}
 		{@const statusDone = match && match[2] === 'true'}
 		{#if statusTitle}
@@ -104,10 +110,10 @@
 				</div>
 			</div>
 		{:else}
-			{token.text}
+			{text}
 		{/if}
-	{:else if token.text.includes(`<file type="html"`)}
-		{@const match = token.text.match(/<file type="html" id="([^"]+)"/)}
+	{:else if text.includes(`<file type="html"`)}
+		{@const match = text.match(/<file type="html" id="([^"]+)"/)}
 		{@const fileId = match && match[1]}
 		{#if fileId}
 			<iframe
@@ -133,9 +139,9 @@
 				}}
 			></iframe>
 		{/if}
-	{:else if token.text.trim().match(/^<br\s*\/?>$/i)}
+	{:else if text.trim().match(/^<br\s*\/?>$/i)}
 		<br />
 	{:else}
-		{token.text}
+		{text}
 	{/if}
 {/if}
