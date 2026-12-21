@@ -31,8 +31,8 @@ function parseAttributes(tag: string): { [key: string]: string } {
 
 function detailsTokenizer(this: TokenizerThis, src: string) {
 	// Updated regex to capture attributes inside <details>
-	const detailsRegex = /^<details(\s+[^>]*)?>\n/;
-	const summaryRegex = /^<summary>(.*?)<\/summary>\n/;
+	const detailsRegex = /^<details(\s+[^>]*)?>/;
+	const summaryRegex = /^<summary>(.*?)<\/summary>/;
 
 	const detailsMatch = detailsRegex.exec(src);
 	if (detailsMatch) {
