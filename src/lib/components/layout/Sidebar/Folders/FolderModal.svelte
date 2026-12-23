@@ -22,7 +22,7 @@
 	import { toast } from 'svelte-sonner';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
-	import { baseModels, user, config, settings } from '$lib/stores';
+	import { baseModels, user, config, settings, imageModels } from '$lib/stores';
 	import { getModels } from '$lib/apis';
 	import ModelSelector from '$lib/components/chat/ModelSelector/Selector.svelte';
 	import FolderOpen from '$lib/components/icons/FolderOpen.svelte';
@@ -33,7 +33,8 @@
 	import Textarea from '$lib/components/common/Textarea.svelte';
 	import Knowledge from '$lib/components/workspace/Models/Knowledge.svelte';
 	import { getFolderById } from '$lib/apis/folders';
-	import { imageGenerations } from '$lib/apis/images';
+	import { imageGenerations, getImageModels } from '$lib/apis/images';
+	import { WEBUI_API_BASE_URL } from '$lib/constants';
 	import { machineIdOf } from '$lib/utils/machines';
 	const i18n = getContext<Writable<I18n>>('i18n');
 
@@ -50,11 +51,21 @@
 	let meta: {
 		background_image_url: string | null;
 		avatar_url: string | null;
+		avatar_prompt: string;
+		avatar_style: string;
+		avatar_style_custom: string;
+		avatar_llm_model: string;
+		avatar_image_model: string;
 		icon: string;
 		[key: string]: unknown;
 	} = {
 		background_image_url: null,
 		avatar_url: null,
+		avatar_prompt: '',
+		avatar_style: 'flat',
+		avatar_style_custom: '',
+		avatar_llm_model: '',
+		avatar_image_model: '',
 		icon: ''
 	};
 	let data = {
@@ -68,6 +79,8 @@
 
 	let loading = false;
 	let avatarGenerating = false;
+	let avatarExtracting = false;
+	let avatarRunId = 0;
 	let selectedTab = 'general';
 	let showAccessModal = false;
 	let showAdvanced = false;
@@ -126,25 +139,190 @@
 		!!$config?.features?.enable_image_generation &&
 		($user?.role === 'admin' || !!$user?.permissions?.features?.image_generation);
 
-	const generateAvatar = async () => {
-		if (avatarGenerating) return;
+	$: avatarBusy = avatarGenerating || avatarExtracting;
 
-		const systemPrompt = (data.system_prompt ?? '').trim();
-		const fallbackPrompt = [name.trim(), (data.description ?? '').trim()]
-			.filter(Boolean)
-			.join(' - ');
-		const persona = systemPrompt || fallbackPrompt;
+	// Agent models need the machine context of a chat request, which the avatar prompt
+	// extraction call does not carry, so only regular models are offered here.
+	$: avatarLlmModelOptions = folderModels.filter((m) => !m.id.startsWith('agent:'));
+
+	$: avatarImageModelOptions = (() => {
+		const available = ($imageModels ?? []).filter((m) => m.image_generation);
+		const multiConnection = new Set(available.map((m) => m.connection_id)).size > 1;
+		const options = available.map((m) => ({
+			value: m.id,
+			label: multiConnection ? `${m.name} (${m.connection_name})` : m.name
+		}));
+		if (meta.avatar_image_model && !options.some((opt) => opt.value === meta.avatar_image_model)) {
+			options.unshift({ value: meta.avatar_image_model, label: $i18n.t('Unavailable') });
+		}
+		return options;
+	})();
+
+	const AVATAR_STYLE_OPTIONS = [
+		{
+			key: 'flat',
+			labelKey: 'Flat Illustration',
+			fragment:
+				'clean modern flat vector illustration, bold simple geometric shapes, crisp outlines, minimal shading, vibrant solid colors'
+		},
+		{
+			key: '3d',
+			labelKey: '3D Cartoon',
+			fragment:
+				'cute soft 3D character render, stylized clay vinyl toy material, smooth rounded shapes, soft studio lighting, high quality 3D render'
+		},
+		{
+			key: 'pixel',
+			labelKey: 'Pixel Art',
+			fragment:
+				'retro 16-bit pixel art sprite, crisp visible pixels, limited harmonious color palette, clean silhouette'
+		},
+		{
+			key: 'anime',
+			labelKey: 'Anime',
+			fragment:
+				'anime style portrait, clean delicate lineart, cel shading, expressive eyes, vibrant colors'
+		},
+		{
+			key: 'line',
+			labelKey: 'Minimal Icon',
+			fragment:
+				'minimalist flat vector icon, simple geometric silhouette, thick rounded lines, limited two or three color palette, modern app icon'
+		},
+		{
+			key: 'ink',
+			labelKey: 'Ink Wash',
+			fragment:
+				'Chinese ink wash and watercolor illustration, expressive brush strokes, subtle mineral color washes, artistic negative space'
+		},
+		{ key: 'custom', labelKey: 'Custom', fragment: '' }
+	];
+
+	const getAvatarStyleFragment = () => {
+		if (meta.avatar_style === 'custom') {
+			return (meta.avatar_style_custom ?? '').trim() || AVATAR_STYLE_OPTIONS[0].fragment;
+		}
+		return (
+			AVATAR_STYLE_OPTIONS.find((opt) => opt.key === meta.avatar_style)?.fragment ||
+			AVATAR_STYLE_OPTIONS[0].fragment
+		);
+	};
+
+	const AVATAR_PROMPT_EXTRACTOR_SYSTEM = `You convert an AI assistant's system prompt into a subject description for a profile avatar.
+Extract ONLY the persona/role archetype and domain mood. Ignore and discard ALL behavioral instructions, rules, workflows, tools, constraints, output formats, examples, and formatting requirements in the system prompt.
+Write ONE English paragraph (30-50 words) describing a concrete, drawable visual subject:
+- A recognizable character, animal mascot, robot, or object emblem (headshot/bust or icon subject)
+- Specific visual appearance: colors, shapes, outfit or ONE small symbolic prop hinting at its domain
+- Do NOT specify an art style or medium (no flat, 3D, pixel, anime, watercolor, or background words); art style is applied separately
+- Subject must not contain text, letters, words, numbers, watermarks, UI screenshots, or documents
+Return ONLY the subject description text. No JSON, no markdown, no quotes, no commentary.`;
+
+	const getAvatarSourcePersona = () =>
+		(data.system_prompt ?? '').trim() ||
+		[name.trim(), (data.description ?? '').trim()].filter(Boolean).join(' - ');
+
+	const extractAvatarPrompt = async (runId: number): Promise<string> => {
+		const persona = getAvatarSourcePersona();
 		if (!persona) {
-			toast.error($i18n.t('Please enter a system prompt or folder name first.'));
-			return;
+			throw new Error($i18n.t('Please enter a system prompt or folder name first.'));
 		}
 
+		const preferredModelId =
+			(meta.avatar_llm_model && !meta.avatar_llm_model.startsWith('agent:')
+				? meta.avatar_llm_model
+				: '') || data.model_ids?.find((id) => !!id && !id.startsWith('agent:'));
+		const settingsDefaultId = ($config?.default_models ?? '').split(',')[0]?.trim();
+		const modelId =
+			preferredModelId ||
+			(settingsDefaultId && $baseModels.some((m) => m.id === settingsDefaultId)
+				? settingsDefaultId
+				: '') ||
+			$baseModels.find((m) => !m.id.startsWith('agent:'))?.id ||
+			'';
+		if (!modelId) {
+			throw new Error($i18n.t('No model available to extract the avatar prompt.'));
+		}
+
+		const res = await fetch(`${WEBUI_API_BASE_URL}/chat/completions`, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				Authorization: `Bearer ${localStorage.token}`
+			},
+			body: JSON.stringify({
+				model: modelId,
+				stream: false,
+				messages: [
+					{ role: 'system', content: AVATAR_PROMPT_EXTRACTOR_SYSTEM },
+					{
+						role: 'user',
+						content: `Assistant name: ${name.trim() || 'Assistant'}\nDescription: ${(data.description ?? '').trim()}\nSystem prompt:\n${persona.slice(0, 6000)}`
+					}
+				]
+			})
+		});
+		const json = await res.json().catch(() => null);
+		if (runId !== avatarRunId) return '';
+		if (!res.ok) {
+			throw new Error(
+				(typeof json?.detail === 'string' && json.detail) ||
+					$i18n.t('Failed to extract avatar prompt')
+			);
+		}
+		const content = json?.choices?.[0]?.message?.content;
+		const prompt = (typeof content === 'string' ? content : '')
+			.trim()
+			.replace(/^```[\w-]*\s*/i, '')
+			.replace(/\s*```$/, '')
+			.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+			.trim();
+		if (!prompt) throw new Error($i18n.t('Failed to extract avatar prompt'));
+		return prompt;
+	};
+
+	const extractAvatarPromptHandler = async () => {
+		if (avatarBusy) return false;
+		const runId = ++avatarRunId;
+		avatarExtracting = true;
+		try {
+			const prompt = await extractAvatarPrompt(runId);
+			if (prompt) meta = { ...meta, avatar_prompt: prompt };
+			return !!prompt;
+		} catch (error) {
+			if (runId === avatarRunId) {
+				const msg = error instanceof Error ? error.message : `${error || ''}`;
+				toast.error(msg || $i18n.t('Failed to extract avatar prompt'));
+			}
+			return false;
+		} finally {
+			if (runId === avatarRunId) avatarExtracting = false;
+		}
+	};
+
+	const generateAvatar = async () => {
+		if (avatarBusy) return;
+
+		let prompt = (meta.avatar_prompt ?? '').trim();
+		const runId = ++avatarRunId;
 		avatarGenerating = true;
 		try {
+			// Two-step pipeline: LLM turns system prompt into a visual prompt first;
+			// the image model only ever receives that visual prompt, never raw system rules.
+			if (!prompt) {
+				avatarExtracting = true;
+				prompt = await extractAvatarPrompt(runId);
+				avatarExtracting = false;
+				if (!prompt || runId !== avatarRunId) return;
+				meta = { ...meta, avatar_prompt: prompt };
+			}
+
+			const imagePrompt = `${prompt.replace(/[.\s]+$/, '')}, ${getAvatarStyleFragment()}, square profile avatar icon, centered composition, simple clean background, high contrast, no text, no letters, no numbers, no watermark`;
 			const result = await imageGenerations(
 				localStorage.token,
-				`Design a square profile avatar icon for an AI assistant. Assistant persona and instructions: ${persona}. Centered character portrait or emblem, clean modern illustration style, simple solid background, no text or letters, suitable as a small profile picture.`
+				imagePrompt,
+				meta.avatar_image_model || undefined
 			);
+			if (runId !== avatarRunId) return;
 			const url = result?.[0]?.url;
 			if (url) {
 				meta = { ...meta, avatar_url: url };
@@ -152,9 +330,15 @@
 				toast.error($i18n.t('Failed to generate avatar'));
 			}
 		} catch (error) {
-			toast.error(`${error || $i18n.t('Failed to generate avatar')}`);
+			if (runId === avatarRunId) {
+				const msg = error instanceof Error ? error.message : `${error || ''}`;
+				toast.error(msg || $i18n.t('Failed to generate avatar'));
+			}
 		} finally {
-			avatarGenerating = false;
+			if (runId === avatarRunId) {
+				avatarGenerating = false;
+				avatarExtracting = false;
+			}
 		}
 	};
 
@@ -209,7 +393,12 @@
 				background_image_url: null,
 				icon: '',
 				...folder.meta,
-				avatar_url: folder.meta?.avatar_url ?? null
+				avatar_url: folder.meta?.avatar_url ?? null,
+				avatar_prompt: folder.meta?.avatar_prompt ?? '',
+				avatar_style: folder.meta?.avatar_style || 'flat',
+				avatar_style_custom: folder.meta?.avatar_style_custom ?? '',
+				avatar_llm_model: folder.meta?.avatar_llm_model ?? '',
+				avatar_image_model: folder.meta?.avatar_image_model ?? ''
 			};
 			data = {
 				system_prompt: '',
@@ -220,6 +409,10 @@
 				machine_id: machineIdOf(folder.data) ?? '',
 				working_directory: folder.data?.working_directory ?? ''
 			};
+		}
+
+		if (canGenerateAvatar && $imageModels === null) {
+			imageModels.set(await getImageModels(localStorage.token).catch(() => []));
 		}
 
 		focusInput();
@@ -251,11 +444,13 @@
 		($user?.role === 'admin' || ($user?.permissions?.features?.memories ?? true));
 
 	$: if (!show) {
+		avatarRunId++;
 		selectedTab = 'general';
 		showAccessModal = false;
 		showAdvanced = false;
 		showDirectoryPicker = false;
 		avatarGenerating = false;
+		avatarExtracting = false;
 	}
 
 	$: if (!show && !edit) {
@@ -263,6 +458,11 @@
 		meta = {
 			background_image_url: null,
 			avatar_url: null,
+			avatar_prompt: '',
+			avatar_style: 'flat',
+			avatar_style_custom: '',
+			avatar_llm_model: '',
+			avatar_image_model: '',
 			icon: ''
 		};
 		data = {
@@ -456,14 +656,14 @@
 									<button
 										type="button"
 										class="text-xs text-base-500 transition hover:text-base-700 dark:hover:text-base-200"
-										disabled={loading || avatarGenerating}
+										disabled={loading || avatarBusy}
 										on:click={() => (meta = { ...meta, avatar_url: null })}
 									>
 										{$i18n.t('Remove')}
 									</button>
 								{/if}
 							</div>
-							<div class="flex items-center gap-3">
+							<div class="flex items-start gap-3">
 								<div
 									class="flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-base-50 text-base-500 dark:bg-base-850/40 dark:text-base-400"
 								>
@@ -480,16 +680,20 @@
 									{/if}
 								</div>
 								{#if canGenerateAvatar}
-									<div class="flex min-w-0 flex-col gap-1">
+									<div class="flex min-w-0 flex-1 flex-col gap-1.5">
 										<button
 											type="button"
 											class="flex w-fit items-center gap-1.5 rounded-lg bg-base-100/70 px-2.5 py-1 text-xs text-base-800 transition hover:bg-base-100 disabled:opacity-60 dark:bg-base-850 dark:text-base-100 dark:hover:bg-base-800"
-											disabled={loading || avatarGenerating}
+											disabled={loading || avatarBusy}
 											on:click={generateAvatar}
 										>
-											{#if avatarGenerating}
+											{#if avatarBusy}
 												<Spinner className="size-3.5" />
-												<span>{$i18n.t('Generating...')}</span>
+												<span
+													>{avatarExtracting
+														? $i18n.t('Extracting prompt...')
+														: $i18n.t('Generating...')}</span
+												>
 											{:else}
 												<SparklesIcon className="size-3.5" />
 												<span>
@@ -501,12 +705,117 @@
 										</button>
 										<span class="text-[0.6875rem] leading-snug text-base-500">
 											{$i18n.t(
-												'Generated from the system prompt using text-to-image. Click Save to apply.'
+												'Uses an LLM to turn the system prompt into a visual description, then generates the image from that description. Click Save to apply.'
 											)}
 										</span>
 									</div>
 								{/if}
 							</div>
+							{#if canGenerateAvatar}
+								<div class="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+									<div>
+										<label
+											for="folder-avatar-llm-model"
+											class="mb-1 block text-xs font-normal text-base-500"
+										>
+											{$i18n.t('Prompt Extraction Model')}
+										</label>
+										<select
+											id="folder-avatar-llm-model"
+											class="w-full rounded-lg bg-base-50 px-2 py-1.5 text-xs text-base-800 outline-hidden disabled:opacity-60 dark:bg-base-850 dark:text-base-100"
+											bind:value={meta.avatar_llm_model}
+											disabled={loading || avatarBusy}
+										>
+											<option value="">{$i18n.t('Default')}</option>
+											{#each avatarLlmModelOptions as m (m.id)}
+												<option value={m.id}>{m.name}</option>
+											{/each}
+											{#if meta.avatar_llm_model && !avatarLlmModelOptions.some((m) => m.id === meta.avatar_llm_model)}
+												<option value={meta.avatar_llm_model}>
+													{$i18n.t('Unavailable')}: {meta.avatar_llm_model}
+												</option>
+											{/if}
+										</select>
+									</div>
+									<div>
+										<label
+											for="folder-avatar-image-model"
+											class="mb-1 block text-xs font-normal text-base-500"
+										>
+											{$i18n.t('Image Generation Model')}
+										</label>
+										<select
+											id="folder-avatar-image-model"
+											class="w-full rounded-lg bg-base-50 px-2 py-1.5 text-xs text-base-800 outline-hidden disabled:opacity-60 dark:bg-base-850 dark:text-base-100"
+											bind:value={meta.avatar_image_model}
+											disabled={loading || avatarBusy}
+										>
+											<option value="">{$i18n.t('Default')}</option>
+											{#each avatarImageModelOptions as item (item.value)}
+												<option value={item.value}>{item.label}</option>
+											{/each}
+										</select>
+									</div>
+								</div>
+								<div class="mt-2.5">
+									<span class="mb-1 block text-xs font-normal text-base-500">
+										{$i18n.t('Avatar Style')}
+									</span>
+									<div class="flex flex-wrap gap-1.5">
+										{#each AVATAR_STYLE_OPTIONS as style (style.key)}
+											<button
+												type="button"
+												class="rounded-full px-2.5 py-1 text-xs transition disabled:opacity-60 {meta.avatar_style ===
+												style.key
+													? 'bg-base-900 text-base-0 dark:bg-base-100 dark:text-base-900'
+													: 'bg-base-50 text-base-600 hover:bg-base-100 dark:bg-base-850 dark:text-base-300 dark:hover:bg-base-800'}"
+												disabled={loading || avatarBusy}
+												on:click={() => (meta = { ...meta, avatar_style: style.key })}
+											>
+												{$i18n.t(style.labelKey)}
+											</button>
+										{/each}
+									</div>
+									{#if meta.avatar_style === 'custom'}
+										<input
+											type="text"
+											class="mt-1.5 w-full rounded-lg bg-base-50 px-2.5 py-1.5 text-xs dark:bg-base-850 dark:text-base-200 placeholder:text-base-400 dark:placeholder:text-base-600 outline-hidden disabled:opacity-60"
+											placeholder={$i18n.t(
+												'Describe a custom art style, e.g. watercolor, cyberpunk neon, clay figurine...'
+											)}
+											aria-label={$i18n.t('Custom')}
+											disabled={loading || avatarBusy}
+											bind:value={meta.avatar_style_custom}
+										/>
+									{/if}
+								</div>
+								<div class="mt-2">
+									<div class="mb-1 flex items-center justify-between">
+										<label for="folder-avatar-prompt" class="text-xs font-normal text-base-500">
+											{$i18n.t('Avatar Image Prompt')}
+										</label>
+										<button
+											type="button"
+											class="text-xs text-base-500 transition hover:text-base-700 disabled:opacity-60 dark:hover:text-base-200"
+											disabled={loading || avatarBusy}
+											on:click={extractAvatarPromptHandler}
+										>
+											{$i18n.t('Extract from system prompt')}
+										</button>
+									</div>
+									<Textarea
+										id="folder-avatar-prompt"
+										ariaLabel={$i18n.t('Avatar Image Prompt')}
+										rows={3}
+										placeholder={$i18n.t(
+											'Subject and appearance prompt; combined with the selected avatar style when generating. Leave blank to auto-extract from the system prompt.'
+										)}
+										className="w-full rounded-lg bg-base-50 px-2.5 py-1.5 text-xs dark:bg-base-850 dark:text-base-200 placeholder:text-base-400 dark:placeholder:text-base-600 outline-hidden disabled:opacity-60"
+										disabled={loading || avatarBusy}
+										bind:value={meta.avatar_prompt}
+									/>
+								</div>
+							{/if}
 						</div>
 					{/if}
 
