@@ -185,7 +185,6 @@
 					<!-- {$i18n.t('Add Custom Prompt')} -->
 					<!-- {$i18n.t('Talk to Model')} -->
 					<!-- {$i18n.t('Generate Message Pair')} -->
-					<!-- {$i18n.t('Regenerate Response')} -->
 					<!-- {$i18n.t('Allow Tool Call')} -->
 					<!-- {$i18n.t('Deny Tool Call')} -->
 					<!-- {$i18n.t('Stop Generating')} -->

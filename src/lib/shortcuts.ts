@@ -63,7 +63,6 @@ export enum Shortcut {
 
 	//Message
 	GENERATE_MESSAGE_PAIR = 'generateMessagePair',
-	REGENERATE_RESPONSE = 'regenerateResponse',
 	ALLOW_TOOL_CALL = 'allowToolCall',
 	DENY_TOOL_CALL = 'denyToolCall',
 	COPY_LAST_CODE_BLOCK = 'copyLastCodeBlock',
@@ -107,7 +106,6 @@ export const CONFIGURABLE_SHORTCUTS = [
 	Shortcut.FOCUS_INPUT,
 	Shortcut.CLEAR_INPUT_SELECTIONS,
 	Shortcut.GENERATE_MESSAGE_PAIR,
-	Shortcut.REGENERATE_RESPONSE,
 	Shortcut.ALLOW_TOOL_CALL,
 	Shortcut.DENY_TOOL_CALL,
 	Shortcut.COPY_LAST_CODE_BLOCK,
@@ -151,7 +149,6 @@ export const DEFAULT_KEYBINDINGS: KeybindingsMap = {
 	[Shortcut.FOCUS_INPUT]: 'Shift+Escape',
 	[Shortcut.CLEAR_INPUT_SELECTIONS]: 'Escape',
 	[Shortcut.GENERATE_MESSAGE_PAIR]: 'Cmd+Shift+Enter',
-	[Shortcut.REGENERATE_RESPONSE]: 'Cmd+R',
 	[Shortcut.ALLOW_TOOL_CALL]: 'Cmd+Alt+Enter',
 	[Shortcut.DENY_TOOL_CALL]: 'Cmd+Alt+Backspace',
 	[Shortcut.COPY_LAST_CODE_BLOCK]: 'Cmd+Shift+;',
@@ -520,13 +517,6 @@ export const shortcuts: ShortcutRegistry = {
 		category: 'Message',
 		configurable: true,
 		tooltip: 'Only active when the chat input is in focus.'
-	},
-	[Shortcut.REGENERATE_RESPONSE]: {
-		name: (t) => t('settings.personal.shortcuts.regenerateResponse.label'),
-		description: (t) => t('settings.personal.shortcuts.regenerateResponse.description'),
-		keys: ['mod', 'R'],
-		category: 'Message',
-		configurable: true
 	},
 	[Shortcut.ALLOW_TOOL_CALL]: {
 		name: (t) => t('settings.personal.shortcuts.allowToolCall.label'),

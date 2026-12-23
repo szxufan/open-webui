@@ -454,13 +454,6 @@
 						event.preventDefault();
 						button.click();
 					}
-				} else if (
-					shortcut === Shortcut.REGENERATE_RESPONSE &&
-					document.activeElement === chatInput()
-				) {
-					console.log('Shortcut triggered: REGENERATE_RESPONSE');
-					event.preventDefault();
-					chatElements('.regenerate-response-button').at(-1)?.click();
 				}
 			});
 		};

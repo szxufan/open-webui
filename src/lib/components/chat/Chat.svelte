@@ -242,8 +242,10 @@
 	const selectedMachineId = tabbed ? writable(get(_selectedMachineId)) : _selectedMachineId;
 	const machineSkills = tabbed ? writable<any[]>([]) : _machineSkills;
 	const models = tabbed ? writable(get(_models)) : _models;
+	const chatFolderIdStore = writable<string | null>(null);
 	setChatContext({
 		chatId,
+		folderId: chatFolderIdStore,
 		models,
 		temporary: temporaryChat,
 		audioQueue,
@@ -592,6 +594,7 @@
 		if (id === chatFolderId) machineFixed = !!machineId && scope !== 'chat' && scope !== 'model';
 	};
 	$: chatFolderId = (chat ? chat.folder_id : (draftFolderId ?? $selectedFolder?.id)) ?? null;
+	$: chatFolderIdStore.set(chatFolderId);
 	$: if ($machines) void checkFolderMachine(chatFolderId);
 
 	// This chat's folders with their memory defaults, outermost first. The sidebar list carries the tree;

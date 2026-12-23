@@ -13,6 +13,7 @@
 	import EmojiPicker from '$lib/components/common/EmojiPicker.svelte';
 	import Emoji from '$lib/components/common/Emoji.svelte';
 	import FolderIcon from '$lib/components/icons/Folder.svelte';
+	import SparklesIcon from '$lib/components/icons/Sparkles.svelte';
 	import SettingsAlt from '$lib/components/icons/SettingsAlt.svelte';
 	import Face from '$lib/components/icons/Face.svelte';
 	import ChevronLeft from '$lib/components/icons/ChevronLeft.svelte';
@@ -32,6 +33,7 @@
 	import Textarea from '$lib/components/common/Textarea.svelte';
 	import Knowledge from '$lib/components/workspace/Models/Knowledge.svelte';
 	import { getFolderById } from '$lib/apis/folders';
+	import { imageGenerations } from '$lib/apis/images';
 	import { machineIdOf } from '$lib/utils/machines';
 	const i18n = getContext<Writable<I18n>>('i18n');
 
@@ -45,8 +47,14 @@
 
 	let folder: any = null;
 	let name = '';
-	let meta: { background_image_url: string | null; icon: string; [key: string]: unknown } = {
+	let meta: {
+		background_image_url: string | null;
+		avatar_url: string | null;
+		icon: string;
+		[key: string]: unknown;
+	} = {
 		background_image_url: null,
+		avatar_url: null,
 		icon: ''
 	};
 	let data = {
@@ -59,6 +67,7 @@
 	};
 
 	let loading = false;
+	let avatarGenerating = false;
 	let selectedTab = 'general';
 	let showAccessModal = false;
 	let showAdvanced = false;
@@ -113,6 +122,42 @@
 		modelRequest++;
 	});
 
+	$: canGenerateAvatar =
+		!!$config?.features?.enable_image_generation &&
+		($user?.role === 'admin' || !!$user?.permissions?.features?.image_generation);
+
+	const generateAvatar = async () => {
+		if (avatarGenerating) return;
+
+		const systemPrompt = (data.system_prompt ?? '').trim();
+		const fallbackPrompt = [name.trim(), (data.description ?? '').trim()]
+			.filter(Boolean)
+			.join(' - ');
+		const persona = systemPrompt || fallbackPrompt;
+		if (!persona) {
+			toast.error($i18n.t('Please enter a system prompt or folder name first.'));
+			return;
+		}
+
+		avatarGenerating = true;
+		try {
+			const result = await imageGenerations(
+				localStorage.token,
+				`Design a square profile avatar icon for an AI assistant. Assistant persona and instructions: ${persona}. Centered character portrait or emblem, clean modern illustration style, simple solid background, no text or letters, suitable as a small profile picture.`
+			);
+			const url = result?.[0]?.url;
+			if (url) {
+				meta = { ...meta, avatar_url: url };
+			} else {
+				toast.error($i18n.t('Failed to generate avatar'));
+			}
+		} catch (error) {
+			toast.error(`${error || $i18n.t('Failed to generate avatar')}`);
+		} finally {
+			avatarGenerating = false;
+		}
+	};
+
 	const submitHandler = async () => {
 		loading = true;
 
@@ -163,7 +208,8 @@
 			meta = {
 				background_image_url: null,
 				icon: '',
-				...folder.meta
+				...folder.meta,
+				avatar_url: folder.meta?.avatar_url ?? null
 			};
 			data = {
 				system_prompt: '',
@@ -209,12 +255,14 @@
 		showAccessModal = false;
 		showAdvanced = false;
 		showDirectoryPicker = false;
+		avatarGenerating = false;
 	}
 
 	$: if (!show && !edit) {
 		name = '';
 		meta = {
 			background_image_url: null,
+			avatar_url: null,
 			icon: ''
 		};
 		data = {
@@ -397,6 +445,68 @@
 								maxSize={200}
 								bind:value={data.system_prompt}
 							/>
+						</div>
+					{/if}
+
+					{#if canGenerateAvatar || meta.avatar_url}
+						<div class="my-2">
+							<div class="mb-1 flex items-center justify-between">
+								<span class="block text-xs text-base-500">{$i18n.t('Assistant Avatar')}</span>
+								{#if meta.avatar_url}
+									<button
+										type="button"
+										class="text-xs text-base-500 transition hover:text-base-700 dark:hover:text-base-200"
+										disabled={loading || avatarGenerating}
+										on:click={() => (meta = { ...meta, avatar_url: null })}
+									>
+										{$i18n.t('Remove')}
+									</button>
+								{/if}
+							</div>
+							<div class="flex items-center gap-3">
+								<div
+									class="flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-base-50 text-base-500 dark:bg-base-850/40 dark:text-base-400"
+								>
+									{#if meta.avatar_url}
+										<img
+											src={meta.avatar_url}
+											alt={$i18n.t('Assistant Avatar')}
+											class="size-full object-cover"
+										/>
+									{:else if meta.icon}
+										<Emoji shortCode={meta.icon} className="size-6" />
+									{:else}
+										<FolderIcon className="size-6" />
+									{/if}
+								</div>
+								{#if canGenerateAvatar}
+									<div class="flex min-w-0 flex-col gap-1">
+										<button
+											type="button"
+											class="flex w-fit items-center gap-1.5 rounded-lg bg-base-100/70 px-2.5 py-1 text-xs text-base-800 transition hover:bg-base-100 disabled:opacity-60 dark:bg-base-850 dark:text-base-100 dark:hover:bg-base-800"
+											disabled={loading || avatarGenerating}
+											on:click={generateAvatar}
+										>
+											{#if avatarGenerating}
+												<Spinner className="size-3.5" />
+												<span>{$i18n.t('Generating...')}</span>
+											{:else}
+												<SparklesIcon className="size-3.5" />
+												<span>
+													{meta.avatar_url
+														? $i18n.t('Regenerate Avatar')
+														: $i18n.t('Generate Avatar')}
+												</span>
+											{/if}
+										</button>
+										<span class="text-[0.6875rem] leading-snug text-base-500">
+											{$i18n.t(
+												'Generated from the system prompt using text-to-image. Click Save to apply.'
+											)}
+										</span>
+									</div>
+								{/if}
+							</div>
 						</div>
 					{/if}
 

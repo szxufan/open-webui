@@ -35,6 +35,7 @@ export type AppLayoutContext = {
 /** State of the chat a component is rendered in, so a side chat doesn't read the main chat's. */
 export type ChatContext = {
 	chatId: typeof import('$lib/stores').chatId;
+	folderId?: import('svelte/store').Writable<string | null>;
 	models: typeof import('$lib/stores').models;
 	temporary: typeof import('$lib/stores').temporaryChat;
 	audioQueue: typeof import('$lib/stores').audioQueue;

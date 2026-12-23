@@ -9,7 +9,7 @@
 
 	import { createEventDispatcher, onDestroy } from 'svelte';
 	import { onMount, tick, getContext } from 'svelte';
-	import type { Writable } from 'svelte/store';
+	import { writable, type Writable } from 'svelte/store';
 	import type { i18n as i18nType, t } from 'i18next';
 
 	const i18n = getContext<Writable<i18nType>>('i18n');
@@ -20,7 +20,16 @@
 	import { getChatById } from '$lib/apis/chats';
 	import { generateTags } from '$lib/apis';
 
-	import { config, settings, TTSWorker, user, visibleControls } from '$lib/stores';
+	import {
+		config,
+		settings,
+		TTSWorker,
+		user,
+		visibleControls,
+		folders,
+		selectedFolder
+	} from '$lib/stores';
+	import { folderStates, loadFolderDetails } from '$lib/stores/folderStates';
 	import { synthesizeOpenAISpeech } from '$lib/apis/audio';
 	import { imageGenerations } from '$lib/apis/images';
 	import {
@@ -72,7 +81,8 @@
 	import { getOutputText, replaceOutputMessageText, type OutputItem } from './structuredOutput';
 	import { getChatContext } from '$lib/components/chat/context';
 
-	const { audioQueue, models } = getChatContext();
+	const { audioQueue, models, folderId: contextFolderId } = getChatContext();
+	const folderIdStore = contextFolderId ?? writable<string | null>(null);
 
 	interface MessageType {
 		user_id?: string;
@@ -227,6 +237,23 @@
 		: message?.selectedModelId;
 	$: showSelectedModel = !!message?.selectedModelId && message?.strategy !== 'random';
 	$: responseTimestamp = message?.meta?.response_ended_at ?? message?.timestamp;
+
+	$: currentFolderId = $folderIdStore ?? null;
+	$: if (currentFolderId) {
+		loadFolderDetails(localStorage.token, currentFolderId).catch(() => null);
+	}
+	$: folderDetails = currentFolderId ? ($folderStates[currentFolderId]?.details ?? null) : null;
+	$: sidebarFolder = currentFolderId
+		? (($folders as any[]) ?? []).find((folder) => folder.id === currentFolderId)
+		: null;
+	$: activeFolder =
+		folderDetails ?? ($selectedFolder?.id === currentFolderId ? $selectedFolder : null);
+	$: folderName = currentFolderId ? (activeFolder?.name ?? sidebarFolder?.name ?? null) : null;
+	$: folderAvatarUrl = currentFolderId ? (activeFolder?.meta?.avatar_url ?? '') : '';
+	$: assistantDisplayName = folderName || localizedModelName;
+	$: assistantAvatarSrc = folderAvatarUrl
+		? folderAvatarUrl
+		: `${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model?.id ?? message.model}&lang=${$i18n.language}&v=${(model?.info as any)?.updated_at}`;
 
 	$: parentMessage = history.messages[message?.parentId];
 	$: statusEntries = message?.statusHistory ?? [...(message?.status ? [message?.status] : [])];
@@ -762,7 +789,7 @@
 	>
 		<div class={`shrink-0 ltr:mr-2 rtl:ml-2 hidden @lg:flex mt-0.5 `}>
 			<ProfileImage
-				src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${model?.id ?? message.model}&lang=${$i18n.language}&v=${model?.info?.updated_at}`}
+				src={assistantAvatarSrc}
 				className={'size-7 assistant-message-profile-image rounded-lg!'}
 			/>
 		</div>
@@ -770,12 +797,12 @@
 		<div class="flex-auto w-0 ps-1 relative">
 			{#if !compactPreview}
 				<Name>
-					<Tooltip content={localizedModelName} placement="top-start">
+					<Tooltip content={assistantDisplayName} placement="top-start">
 						<span
 							id="response-message-model-name"
 							class="line-clamp-1 text-base-1000 dark:text-base-0"
 						>
-							{localizedModelName}
+							{assistantDisplayName}
 						</span>
 					</Tooltip>
 					{#if showSelectedModel}
