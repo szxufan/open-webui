@@ -14,6 +14,7 @@
 	import Emoji from '$lib/components/common/Emoji.svelte';
 	import FolderIcon from '$lib/components/icons/Folder.svelte';
 	import SparklesIcon from '$lib/components/icons/Sparkles.svelte';
+	import RefreshIcon from '$lib/components/icons/Refresh.svelte';
 	import SettingsAlt from '$lib/components/icons/SettingsAlt.svelte';
 	import Face from '$lib/components/icons/Face.svelte';
 	import ChevronLeft from '$lib/components/icons/ChevronLeft.svelte';
@@ -81,6 +82,8 @@
 	let avatarGenerating = false;
 	let avatarExtracting = false;
 	let avatarRunId = 0;
+	let avatarPanelOpen = false;
+	let avatarAdvancedOpen = false;
 	let selectedTab = 'general';
 	let showAccessModal = false;
 	let showAdvanced = false;
@@ -230,6 +233,25 @@
 
 	const AVATAR_PHOTO_STYLE_KEYS = ['portrait', 'film', 'candid', 'bw', 'cinematic'];
 	$: isAvatarPhotoStyle = AVATAR_PHOTO_STYLE_KEYS.includes(meta.avatar_style);
+	$: avatarPhotoStyleOptions = AVATAR_STYLE_OPTIONS.filter((s) =>
+		AVATAR_PHOTO_STYLE_KEYS.includes(s.key)
+	);
+	$: avatarArtStyleOptions = AVATAR_STYLE_OPTIONS.filter(
+		(s) => s.key !== 'custom' && !AVATAR_PHOTO_STYLE_KEYS.includes(s.key)
+	);
+	$: avatarStyleLabel =
+		meta.avatar_style === 'custom'
+			? (meta.avatar_style_custom ?? '').trim() || $i18n.t('Custom')
+			: $i18n.t(
+					AVATAR_STYLE_OPTIONS.find((s) => s.key === meta.avatar_style)?.labelKey ||
+						'Flat Illustration'
+				);
+	$: avatarLlmSummary = meta.avatar_llm_model
+		? (folderModels.find((m) => m.id === meta.avatar_llm_model)?.name ?? meta.avatar_llm_model)
+		: $i18n.t('Default');
+	$: avatarImageSummary =
+		avatarImageModelOptions.find((o) => o.value === meta.avatar_image_model)?.label ||
+		$i18n.t('Default');
 
 	const getAvatarStyleFragment = () => {
 		if (meta.avatar_style === 'custom') {
@@ -351,8 +373,8 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 			if (!prompt) {
 				avatarExtracting = true;
 				prompt = await extractAvatarPrompt(runId);
-				avatarExtracting = false;
 				if (!prompt || runId !== avatarRunId) return;
+				avatarExtracting = false;
 				meta = { ...meta, avatar_prompt: prompt };
 			}
 
@@ -495,6 +517,8 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 		showDirectoryPicker = false;
 		avatarGenerating = false;
 		avatarExtracting = false;
+		avatarPanelOpen = false;
+		avatarAdvancedOpen = false;
 	}
 
 	$: if (!show && !edit) {
@@ -693,23 +717,10 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 					{/if}
 
 					{#if canGenerateAvatar || meta.avatar_url}
-						<div class="my-2">
-							<div class="mb-1 flex items-center justify-between">
-								<span class="block text-xs text-base-500">{$i18n.t('Assistant Avatar')}</span>
-								{#if meta.avatar_url}
-									<button
-										type="button"
-										class="text-xs text-base-500 transition hover:text-base-700 dark:hover:text-base-200"
-										disabled={loading || avatarBusy}
-										on:click={() => (meta = { ...meta, avatar_url: null })}
-									>
-										{$i18n.t('Remove')}
-									</button>
-								{/if}
-							</div>
-							<div class="flex items-start gap-3">
+						<div class="my-2 rounded-xl bg-base-50/70 p-2.5 dark:bg-base-850/25">
+							<div class="flex items-center gap-2.5">
 								<div
-									class="flex size-12 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-base-50 text-base-500 dark:bg-base-850/40 dark:text-base-400"
+									class="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-base-0 text-base-500 dark:bg-base-900 dark:text-base-400"
 								>
 									{#if meta.avatar_url}
 										<img
@@ -718,146 +729,216 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 											class="size-full object-cover"
 										/>
 									{:else if meta.icon}
-										<Emoji shortCode={meta.icon} className="size-6" />
+										<Emoji shortCode={meta.icon} className="size-5" />
 									{:else}
-										<FolderIcon className="size-6" />
+										<FolderIcon className="size-5" />
 									{/if}
 								</div>
-								{#if canGenerateAvatar}
-									<div class="flex min-w-0 flex-1 flex-col gap-1.5">
-										<button
-											type="button"
-											class="flex w-fit items-center gap-1.5 rounded-lg bg-base-100/70 px-2.5 py-1 text-xs text-base-800 transition hover:bg-base-100 disabled:opacity-60 dark:bg-base-850 dark:text-base-100 dark:hover:bg-base-800"
-											disabled={loading || avatarBusy}
-											on:click={generateAvatar}
-										>
-											{#if avatarBusy}
-												<Spinner className="size-3.5" />
-												<span
-													>{avatarExtracting
-														? $i18n.t('Extracting prompt...')
-														: $i18n.t('Generating...')}</span
-												>
-											{:else}
-												<SparklesIcon className="size-3.5" />
-												<span>
-													{meta.avatar_url
-														? $i18n.t('Regenerate Avatar')
-														: $i18n.t('Generate Avatar')}
-												</span>
-											{/if}
-										</button>
-										<span class="text-[0.6875rem] leading-snug text-base-500">
-											{$i18n.t(
-												'Uses an LLM to turn the system prompt into a visual description, then generates the image from that description. Click Save to apply.'
-											)}
-										</span>
+								<div class="min-w-0 flex-1">
+									<div class="text-xs font-medium text-base-800 dark:text-base-100">
+										{$i18n.t('Assistant Avatar')}
 									</div>
+									<div class="truncate text-[0.6875rem] text-base-500">
+										{avatarBusy
+											? avatarExtracting
+												? $i18n.t('Extracting prompt...')
+												: $i18n.t('Generating...')
+											: meta.avatar_url
+												? avatarStyleLabel
+												: $i18n.t('Auto-extract from system prompt')}
+									</div>
+								</div>
+								{#if meta.avatar_url}
+									<button
+										type="button"
+										title={$i18n.t('Remove')}
+										aria-label={$i18n.t('Remove')}
+										class="flex size-6 shrink-0 items-center justify-center rounded-md text-base-400 transition hover:bg-base-100 hover:text-base-700 disabled:opacity-60 dark:hover:bg-base-800 dark:hover:text-base-200"
+										disabled={loading || avatarBusy}
+										on:click={() => (meta = { ...meta, avatar_url: null })}
+									>
+										<XMark className="size-3.5" />
+									</button>
+								{/if}
+								{#if canGenerateAvatar}
+									<button
+										type="button"
+										class="flex h-7 shrink-0 items-center gap-1 rounded-lg bg-base-900 px-2.5 text-xs text-base-0 transition hover:bg-base-800 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
+										disabled={loading || avatarBusy}
+										on:click={generateAvatar}
+									>
+										{#if avatarBusy}
+											<Spinner className="size-3" />
+										{:else}
+											<SparklesIcon className="size-3" />
+										{/if}
+										<span
+											>{meta.avatar_url
+												? $i18n.t('Regenerate Avatar')
+												: $i18n.t('Generate Avatar')}</span
+										>
+									</button>
+									<button
+										type="button"
+										title={$i18n.t('Avatar Settings')}
+										aria-label={$i18n.t('Avatar Settings')}
+										aria-expanded={avatarPanelOpen}
+										class="flex size-6 shrink-0 items-center justify-center rounded-md text-base-500 transition hover:bg-base-100 hover:text-base-700 dark:hover:bg-base-800 dark:hover:text-base-200"
+										on:click={() => (avatarPanelOpen = !avatarPanelOpen)}
+									>
+										<ChevronDown
+											className="size-3.5 transition-transform {avatarPanelOpen
+												? 'rotate-180'
+												: ''}"
+										/>
+									</button>
 								{/if}
 							</div>
-							{#if canGenerateAvatar}
-								<div class="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+
+							{#if canGenerateAvatar && avatarPanelOpen}
+								<div
+									class="mt-2.5 space-y-2.5 border-t border-base-200/60 pt-2.5 dark:border-base-800/50"
+								>
 									<div>
 										<label
-											for="folder-avatar-llm-model"
+											for="folder-avatar-style"
 											class="mb-1 block text-xs font-normal text-base-500"
 										>
-											{$i18n.t('Prompt Extraction Model')}
+											{$i18n.t('Avatar Style')}
 										</label>
 										<select
-											id="folder-avatar-llm-model"
-											class="w-full rounded-lg bg-base-50 px-2 py-1.5 text-xs text-base-800 outline-hidden disabled:opacity-60 dark:bg-base-850 dark:text-base-100"
-											bind:value={meta.avatar_llm_model}
+											id="folder-avatar-style"
+											class="w-full rounded-lg bg-base-0 px-2 py-1.5 text-xs text-base-800 outline-hidden disabled:opacity-60 dark:bg-base-900 dark:text-base-100"
+											bind:value={meta.avatar_style}
 											disabled={loading || avatarBusy}
 										>
-											<option value="">{$i18n.t('Default')}</option>
-											{#each avatarLlmModelOptions as m (m.id)}
-												<option value={m.id}>{m.name}</option>
-											{/each}
-											{#if meta.avatar_llm_model && !avatarLlmModelOptions.some((m) => m.id === meta.avatar_llm_model)}
-												<option value={meta.avatar_llm_model}>
-													{$i18n.t('Unavailable')}: {meta.avatar_llm_model}
-												</option>
-											{/if}
+											<optgroup label={$i18n.t('Photo Styles')}>
+												{#each avatarPhotoStyleOptions as style (style.key)}
+													<option value={style.key}>{$i18n.t(style.labelKey)}</option>
+												{/each}
+											</optgroup>
+											<optgroup label={$i18n.t('Illustration Styles')}>
+												{#each avatarArtStyleOptions as style (style.key)}
+													<option value={style.key}>{$i18n.t(style.labelKey)}</option>
+												{/each}
+											</optgroup>
+											<option value="custom">{$i18n.t('Custom')}</option>
 										</select>
+										{#if meta.avatar_style === 'custom'}
+											<input
+												type="text"
+												class="mt-1.5 w-full rounded-lg bg-base-0 px-2.5 py-1.5 text-xs text-base-800 dark:bg-base-900 dark:text-base-200 placeholder:text-base-400 dark:placeholder:text-base-600 outline-hidden disabled:opacity-60"
+												placeholder={$i18n.t(
+													'Describe a custom art style, e.g. watercolor, cyberpunk neon, clay figurine...'
+												)}
+												aria-label={$i18n.t('Custom')}
+												disabled={loading || avatarBusy}
+												bind:value={meta.avatar_style_custom}
+											/>
+										{/if}
 									</div>
+
 									<div>
-										<label
-											for="folder-avatar-image-model"
-											class="mb-1 block text-xs font-normal text-base-500"
-										>
-											{$i18n.t('Image Generation Model')}
-										</label>
-										<select
-											id="folder-avatar-image-model"
-											class="w-full rounded-lg bg-base-50 px-2 py-1.5 text-xs text-base-800 outline-hidden disabled:opacity-60 dark:bg-base-850 dark:text-base-100"
-											bind:value={meta.avatar_image_model}
-											disabled={loading || avatarBusy}
-										>
-											<option value="">{$i18n.t('Default')}</option>
-											{#each avatarImageModelOptions as item (item.value)}
-												<option value={item.value}>{item.label}</option>
-											{/each}
-										</select>
-									</div>
-								</div>
-								<div class="mt-2.5">
-									<span class="mb-1 block text-xs font-normal text-base-500">
-										{$i18n.t('Avatar Style')}
-									</span>
-									<div class="flex flex-wrap gap-1.5">
-										{#each AVATAR_STYLE_OPTIONS as style (style.key)}
+										<div class="mb-1 flex items-center justify-between">
+											<label for="folder-avatar-prompt" class="text-xs font-normal text-base-500">
+												{$i18n.t('Appearance Prompt')}
+											</label>
 											<button
 												type="button"
-												class="rounded-full px-2.5 py-1 text-xs transition disabled:opacity-60 {meta.avatar_style ===
-												style.key
-													? 'bg-base-900 text-base-0 dark:bg-base-100 dark:text-base-900'
-													: 'bg-base-50 text-base-600 hover:bg-base-100 dark:bg-base-850 dark:text-base-300 dark:hover:bg-base-800'}"
+												title={$i18n.t('Re-extract from system prompt')}
+												aria-label={$i18n.t('Re-extract from system prompt')}
+												class="flex items-center gap-1 text-[0.6875rem] text-base-500 transition hover:text-base-800 disabled:opacity-60 dark:hover:text-base-200"
 												disabled={loading || avatarBusy}
-												on:click={() => (meta = { ...meta, avatar_style: style.key })}
+												on:click={extractAvatarPromptHandler}
 											>
-												{$i18n.t(style.labelKey)}
+												<RefreshIcon className="size-3 {avatarExtracting ? 'animate-spin' : ''}" />
+												<span>{$i18n.t('Re-extract')}</span>
 											</button>
-										{/each}
-									</div>
-									{#if meta.avatar_style === 'custom'}
-										<input
-											type="text"
-											class="mt-1.5 w-full rounded-lg bg-base-50 px-2.5 py-1.5 text-xs dark:bg-base-850 dark:text-base-200 placeholder:text-base-400 dark:placeholder:text-base-600 outline-hidden disabled:opacity-60"
+										</div>
+										<Textarea
+											id="folder-avatar-prompt"
+											ariaLabel={$i18n.t('Appearance Prompt')}
+											rows={2}
 											placeholder={$i18n.t(
-												'Describe a custom art style, e.g. watercolor, cyberpunk neon, clay figurine...'
+												'Leave blank to auto-extract from the system prompt when generating.'
 											)}
-											aria-label={$i18n.t('Custom')}
+											className="w-full rounded-lg bg-base-0 px-2.5 py-1.5 text-xs dark:bg-base-900 dark:text-base-200 placeholder:text-base-400 dark:placeholder:text-base-600 outline-hidden disabled:opacity-60"
 											disabled={loading || avatarBusy}
-											bind:value={meta.avatar_style_custom}
+											bind:value={meta.avatar_prompt}
 										/>
-									{/if}
-								</div>
-								<div class="mt-2">
-									<div class="mb-1 flex items-center justify-between">
-										<label for="folder-avatar-prompt" class="text-xs font-normal text-base-500">
-											{$i18n.t('Avatar Image Prompt')}
-										</label>
+									</div>
+
+									<div>
 										<button
 											type="button"
-											class="text-xs text-base-500 transition hover:text-base-700 disabled:opacity-60 dark:hover:text-base-200"
-											disabled={loading || avatarBusy}
-											on:click={extractAvatarPromptHandler}
+											class="flex w-full items-center justify-between text-xs text-base-500 transition hover:text-base-700 dark:hover:text-base-200"
+											aria-expanded={avatarAdvancedOpen}
+											on:click={() => (avatarAdvancedOpen = !avatarAdvancedOpen)}
 										>
-											{$i18n.t('Extract from system prompt')}
+											<span class="flex shrink-0 items-center gap-1">
+												<ChevronDown
+													className="size-3 transition-transform {avatarAdvancedOpen
+														? 'rotate-180'
+														: ''}"
+												/>
+												<span>{$i18n.t('Advanced')}</span>
+											</span>
+											<span class="truncate ps-3 text-[0.6875rem] text-base-400">
+												{avatarLlmSummary} · {avatarImageSummary}
+											</span>
 										</button>
+										{#if avatarAdvancedOpen}
+											<div class="mt-1.5 grid grid-cols-2 gap-2">
+												<div>
+													<label
+														for="folder-avatar-llm-model"
+														class="mb-1 block text-[0.6875rem] font-normal text-base-500"
+													>
+														{$i18n.t('Prompt Extraction Model')}
+													</label>
+													<select
+														id="folder-avatar-llm-model"
+														class="w-full rounded-lg bg-base-0 px-2 py-1.5 text-xs text-base-800 outline-hidden disabled:opacity-60 dark:bg-base-900 dark:text-base-100"
+														bind:value={meta.avatar_llm_model}
+														disabled={loading || avatarBusy}
+													>
+														<option value="">{$i18n.t('Default')}</option>
+														{#each avatarLlmModelOptions as m (m.id)}
+															<option value={m.id}>{m.name}</option>
+														{/each}
+														{#if meta.avatar_llm_model && !avatarLlmModelOptions.some((m) => m.id === meta.avatar_llm_model)}
+															<option value={meta.avatar_llm_model}>
+																{$i18n.t('Unavailable')}: {meta.avatar_llm_model}
+															</option>
+														{/if}
+													</select>
+												</div>
+												<div>
+													<label
+														for="folder-avatar-image-model"
+														class="mb-1 block text-[0.6875rem] font-normal text-base-500"
+													>
+														{$i18n.t('Image Generation Model')}
+													</label>
+													<select
+														id="folder-avatar-image-model"
+														class="w-full rounded-lg bg-base-0 px-2 py-1.5 text-xs text-base-800 outline-hidden disabled:opacity-60 dark:bg-base-900 dark:text-base-100"
+														bind:value={meta.avatar_image_model}
+														disabled={loading || avatarBusy}
+													>
+														<option value="">{$i18n.t('Default')}</option>
+														{#each avatarImageModelOptions as item (item.value)}
+															<option value={item.value}>{item.label}</option>
+														{/each}
+													</select>
+												</div>
+											</div>
+										{/if}
 									</div>
-									<Textarea
-										id="folder-avatar-prompt"
-										ariaLabel={$i18n.t('Avatar Image Prompt')}
-										rows={3}
-										placeholder={$i18n.t(
-											'Subject and appearance prompt; combined with the selected avatar style when generating. Leave blank to auto-extract from the system prompt.'
-										)}
-										className="w-full rounded-lg bg-base-50 px-2.5 py-1.5 text-xs dark:bg-base-850 dark:text-base-200 placeholder:text-base-400 dark:placeholder:text-base-600 outline-hidden disabled:opacity-60"
-										disabled={loading || avatarBusy}
-										bind:value={meta.avatar_prompt}
-									/>
+
+									<div class="text-[0.6875rem] text-base-400">
+										{$i18n.t('Save the folder to apply.')}
+									</div>
 								</div>
 							{/if}
 						</div>
