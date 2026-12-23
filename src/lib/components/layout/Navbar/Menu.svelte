@@ -8,6 +8,7 @@
 	import { copyToClipboard, createMessagesList, removeAllDetails } from '$lib/utils';
 	import { saveChatPdf, saveTextPdf } from '$lib/utils/pdf';
 	import { getOutputText } from '$lib/components/chat/Messages/structuredOutput';
+	import { stripTurnTimePrefix } from '$lib/utils/turnTime';
 
 	import {
 		mobile,
@@ -68,7 +69,9 @@
 		const history = chat.chat.history;
 		const messages = createMessagesList(history, history.currentId);
 		const chatText = messages.reduce((a, message, i, arr) => {
-			const content = getOutputText(message.output) || removeAllDetails(message.content ?? '');
+			const content =
+				getOutputText(message.output) ||
+				removeAllDetails(stripTurnTimePrefix(message.content ?? ''));
 			return `${a}### ${message.role.toUpperCase()}\n${content}\n\n`;
 		}, '');
 

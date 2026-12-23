@@ -4142,7 +4142,8 @@ async def background_tasks_handler(ctx):
                     if str(message['model']).startswith('agent:'):
                         first_user = next((m for m in messages if m.get('role') == 'user'), {})
                         title = (
-                            replace_skill_mentions_with_labels(first_user.get('content', '')).strip()[:50] or 'New Chat'
+                            replace_skill_mentions_with_labels(get_content_from_message(first_user) or '').strip()[:50]
+                            or 'New Chat'
                         )
                         updated = await Chats.update_chat_title_by_id(
                             metadata['chat_id'], title, expected_title='New Chat'

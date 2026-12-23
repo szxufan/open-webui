@@ -101,6 +101,7 @@
 		displayFileHandler,
 		isRasterImageContentType
 	} from '$lib/utils';
+	import { buildUserTurnContent, stripTurnTimePrefix } from '$lib/utils/turnTime';
 	import { announce } from '$lib/utils/announce';
 	import { AudioQueue } from '$lib/utils/audio';
 	import { RealtimeCall, getBridgeTurnState, type BridgeSubmission } from '$lib/utils/realtime';
@@ -4088,7 +4089,7 @@
 	$: messageQueue = [
 		...backendQueue.map((message: any) => ({
 			id: message.id,
-			prompt: message.content,
+			prompt: stripTurnTimePrefix(message.content ?? ''),
 			files: message.files ?? []
 		})),
 		...($chatRequestQueues[$chatId] ?? [])
@@ -4151,7 +4152,7 @@
 			});
 			if (!message) return;
 			files = message.files ?? [];
-			messageInput?.setText(message.content);
+			messageInput?.setText(stripTurnTimePrefix(message.content ?? ''));
 			if (!$mobile && !$voiceCall) messageInput?.focus({ preventScroll: true });
 			return;
 		}
@@ -4195,7 +4196,7 @@
 		files = [...files, ...(message.files ?? [])];
 		// An emptied chat shows the placeholder's input again.
 		await tick();
-		await draftPrompt(message.content);
+		await draftPrompt(stripTurnTimePrefix(message.content ?? ''));
 	};
 
 	const chatCompletedHandler = async (_chatId, modelId, responseMessageId, messages) => {
@@ -4317,6 +4318,7 @@
 			const messages = createMessagesList(history, history.currentId);
 			const parentMessage = messages.length !== 0 ? messages.at(-1) : null;
 
+			const userMessageTimestamp = Math.floor(Date.now() / 1000);
 			const userMessage = {
 				id: userMessageId,
 				parentId: parentMessage ? parentMessage.id : null,
@@ -4324,8 +4326,12 @@
 				role: 'user',
 				user_id: $user?.id,
 				user: { id: $user?.id, name: $user?.name },
-				content: userPrompt ? userPrompt : `[PROMPT] ${userMessageId}`,
-				timestamp: Math.floor(Date.now() / 1000),
+				content: buildUserTurnContent(
+					userPrompt ? userPrompt : `[PROMPT] ${userMessageId}`,
+					userMessageTimestamp,
+					createMessagesList(history, parentMessage ? parentMessage.id : null)
+				),
+				timestamp: userMessageTimestamp,
 				models: selectedModels
 			};
 
@@ -4370,12 +4376,18 @@
 			let messageId = uuidv4();
 
 			if (message.role === 'user') {
+				const userMessageTimestamp = message.timestamp ?? Math.floor(Date.now() / 1000);
 				const userMessage = {
 					id: messageId,
 					parentId: currentParentId,
 					childrenIds: [],
-					timestamp: Math.floor(Date.now() / 1000),
-					...message
+					...message,
+					content: buildUserTurnContent(
+						message.content,
+						userMessageTimestamp,
+						createMessagesList(history, currentParentId)
+					),
+					timestamp: userMessageTimestamp
 				};
 
 				if (parentMessage) {
@@ -4647,6 +4659,13 @@
 		// A transcribed Bridge message already exists in the same history.
 		const existingUserMessage = history.messages[userMessageId];
 		if (existingUserMessage) userMessage = { ...existingUserMessage, files: userMessage.files };
+		if (!existingUserMessage) {
+			userMessage.content = buildUserTurnContent(
+				userMessage.content,
+				userMessage.timestamp,
+				createMessagesList(history, userMessage.parentId)
+			);
+		}
 		history.messages[userMessageId] = userMessage;
 
 		// Append messageId to childrenIds of parent message
@@ -5953,6 +5972,7 @@
 		let userPrompt = prompt;
 		let userMessageId = uuidv4();
 
+		const userMessageTimestamp = Math.floor(Date.now() / 1000);
 		let userMessage = {
 			id: userMessageId,
 			parentId: parentId,
@@ -5960,9 +5980,13 @@
 			role: 'user',
 			user_id: $user?.id,
 			user: { id: $user?.id, name: $user?.name },
-			content: userPrompt,
+			content: buildUserTurnContent(
+				userPrompt,
+				userMessageTimestamp,
+				createMessagesList(history, parentId)
+			),
 			models: selectedModels,
-			timestamp: Math.floor(Date.now() / 1000) // Unix epoch
+			timestamp: userMessageTimestamp // Unix epoch
 		};
 
 		if (parentId !== null) {
@@ -6846,7 +6870,8 @@
 									}
 									const messages = createMessagesList(history, history.currentId);
 									const title =
-										messages.find((m) => m.role === 'user')?.content ?? $i18n.t('New Chat');
+										stripTurnTimePrefix(messages.find((m) => m.role === 'user')?.content ?? '') ||
+										$i18n.t('New Chat');
 
 									const savedChat = await createNewChat(
 										localStorage.token,

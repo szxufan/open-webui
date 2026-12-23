@@ -7,7 +7,13 @@
 
 	import { toast } from 'svelte-sonner';
 	import { deleteChatMessageById, updateChatById } from '$lib/apis/chats';
-	import { copyToClipboard, extractCurlyBraceWords, getDeepestChildId } from '$lib/utils';
+	import {
+		copyToClipboard,
+		createMessagesList,
+		extractCurlyBraceWords,
+		getDeepestChildId
+	} from '$lib/utils';
+	import { buildUserTurnContent, extractTurnTimePrefix } from '$lib/utils/turnTime';
 	import { getOutputText } from './Messages/structuredOutput';
 
 	import Message from './Messages/Message.svelte';
@@ -366,18 +372,24 @@
 				// New user message
 				let userPrompt = content;
 				let userMessageId = uuidv4();
+				const userMessageTimestamp = Math.floor(Date.now() / 1000);
+				const parentId = history.messages[messageId].parentId;
 
 				let userMessage = {
 					id: userMessageId,
-					parentId: history.messages[messageId].parentId,
+					parentId: parentId,
 					childrenIds: [],
 					role: 'user',
 					user_id: $_user?.id,
 					user: { id: $_user?.id, name: $_user?.name },
-					content: userPrompt,
+					content: buildUserTurnContent(
+						userPrompt,
+						userMessageTimestamp,
+						createMessagesList(history, parentId)
+					),
 					...(files && { files: files }),
 					models: selectedModels,
-					timestamp: Math.floor(Date.now() / 1000) // Unix epoch
+					timestamp: userMessageTimestamp // Unix epoch
 				};
 
 				let messageParentId = history.messages[messageId].parentId;
@@ -395,8 +407,9 @@
 				await tick();
 				await sendMessage(history, userMessageId);
 			} else {
-				// Edit user message
-				history.messages[messageId].content = content;
+				// Edit user message: keep its original hidden time anchor intact.
+				history.messages[messageId].content =
+					extractTurnTimePrefix(history.messages[messageId].content ?? '') + content;
 				history.messages[messageId].files = files;
 				await updateChat();
 			}

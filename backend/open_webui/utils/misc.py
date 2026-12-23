@@ -25,6 +25,8 @@ log = logging.getLogger(__name__)
 SURROGATE_RE = re.compile('[\ud800-\udfff]')
 # Attachment references added by add_file_context, not typed by the user.
 FILE_CONTEXT_RE = re.compile(r'^<attached_files>\n.*?\n</attached_files>\n\n', re.DOTALL)
+# Hidden turn time anchor prepended to WebUI user messages; models read it, UI hides it.
+TURN_TIME_PREFIX_RE = re.compile(r'^<!--\s*current_time:[^\n]*?-->\n{1,2}')
 MAX_DIFF_LINES = 5000
 
 
@@ -246,14 +248,43 @@ def is_user_text_part(item: object) -> bool:
     )
 
 
+def _strip_leading_user_meta_prefixes(text: str) -> str:
+    """Strip leading file-context and turn-time blocks (in either order)."""
+    if not isinstance(text, str):
+        return text
+    remaining = text
+    while remaining:
+        match = FILE_CONTEXT_RE.match(remaining) or TURN_TIME_PREFIX_RE.match(remaining)
+        if not match:
+            break
+        remaining = remaining[len(match.group(0)) :]
+    return remaining
+
+
+def _extract_leading_user_meta_prefixes(text: str) -> str:
+    """Return leading file-context and turn-time blocks in their original order."""
+    if not isinstance(text, str):
+        return ''
+    prefixes = []
+    remaining = text
+    while remaining:
+        match = FILE_CONTEXT_RE.match(remaining) or TURN_TIME_PREFIX_RE.match(remaining)
+        if not match:
+            break
+        prefixes.append(match.group(0))
+        remaining = remaining[len(match.group(0)) :]
+    return ''.join(prefixes)
+
+
 def get_content_from_message(message: dict) -> str | None:
     content = message.get('content')
     if isinstance(content, list):
         for item in content:
             if is_user_text_part(item):
-                return item.get('text')
+                text = item.get('text')
+                return _strip_leading_user_meta_prefixes(text) if isinstance(text, str) else text
     elif content:
-        return FILE_CONTEXT_RE.sub('', content)
+        return _strip_leading_user_meta_prefixes(content)
 
     output_text = get_output_text(message.get('output'))
     return output_text or (content if isinstance(content, str) else None)
@@ -720,11 +751,10 @@ def set_last_user_message_content(content: str, messages: list[dict]) -> list[di
             if isinstance(message.get('content'), list):
                 for item in message['content']:
                     if is_user_text_part(item):
-                        item['text'] = content
+                        item['text'] = _extract_leading_user_meta_prefixes(item.get('text') or '') + content
                         break
             else:
-                file_context_match = FILE_CONTEXT_RE.match(message.get('content') or '')
-                message['content'] = (file_context_match.group(0) if file_context_match else '') + content
+                message['content'] = _extract_leading_user_meta_prefixes(message.get('content') or '') + content
             break
     return messages
 

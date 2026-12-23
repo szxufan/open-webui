@@ -16,6 +16,7 @@
 		isRasterImageContentType,
 		isInternalMessage
 	} from '$lib/utils';
+	import { stripTurnTimePrefix } from '$lib/utils/turnTime';
 	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
 	import equal from 'fast-deep-equal';
 
@@ -75,6 +76,7 @@
 	let editScrollContainer: HTMLDivElement;
 
 	let message = structuredClone(history.messages[messageId]);
+	$: displayContent = stripTurnTimePrefix(message?.content ?? '');
 	$: authorId = message.user_id || message.user?.id || user?.id;
 	$: author =
 		message.user?.id === authorId
@@ -105,7 +107,7 @@
 
 	const editMessageHandler = async () => {
 		edit = true;
-		editedContent = message?.content ?? '';
+		editedContent = displayContent;
 		editedFiles = [...(message.files ?? [])];
 
 		await tick();
@@ -406,13 +408,13 @@
 											target_type: 'chat_message',
 											target_id: message.id,
 											surface_id: 'content',
-											content_hash: () => contentHash(message.content ?? ''),
+											content_hash: () => contentHash(displayContent),
 											enabled: !!chatId
 										}}
 									>
 										<Markdown
 											id={`${chatId}-${message.id}`}
-											content={message.content}
+											content={displayContent}
 											{editCodeBlock}
 											{topPadding}
 										/>
@@ -426,12 +428,12 @@
 											target_type: 'chat_message',
 											target_id: message.id,
 											surface_id: 'content',
-											content_hash: () => contentHash(message.content ?? ''),
+											content_hash: () => contentHash(displayContent),
 											enabled: !!chatId
 										}}
 										dir={$settings?.chatDirection ?? 'auto'}
 									>
-										{message.content}
+										{displayContent}
 									</div>
 								{/if}
 							{/if}
@@ -563,7 +565,7 @@
 									: 'hover-reveal'} inline-flex size-7 shrink-0 items-center justify-center p-1.5 hover:bg-base-1000/5 dark:hover:bg-base-0/5 rounded-lg dark:hover:text-base-400 hover:text-base-600 transition"
 								aria-label={$i18n.t('Copy')}
 								on:click={() => {
-									copyToClipboard(message.content);
+									copyToClipboard(displayContent);
 								}}
 							>
 								<CopyIcon />

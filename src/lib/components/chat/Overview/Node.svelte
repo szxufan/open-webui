@@ -7,6 +7,7 @@
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Heart from '$lib/components/icons/Heart.svelte';
 	import { getOutputText } from '../Messages/structuredOutput';
+	import { stripTurnTimePrefix } from '$lib/utils/turnTime';
 	import { resolveLocalizedModelName } from '$lib/utils/localizedContent';
 
 	const i18n = getContext('i18n');
@@ -15,7 +16,9 @@
 	export let data: $$Props['data'];
 
 	const getMessageContent = (nodeData: any) =>
-		getOutputText(nodeData?.message?.output) || nodeData?.message?.content || '';
+		getOutputText(nodeData?.message?.output) ||
+		stripTurnTimePrefix(nodeData?.message?.content ?? '') ||
+		'';
 
 	$: messageContent = getMessageContent(data);
 	$: isCompacted =
