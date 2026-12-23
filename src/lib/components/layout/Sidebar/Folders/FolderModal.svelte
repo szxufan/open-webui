@@ -195,8 +195,41 @@
 			fragment:
 				'Chinese ink wash and watercolor illustration, expressive brush strokes, subtle mineral color washes, artistic negative space'
 		},
+		{
+			key: 'portrait',
+			labelKey: 'Studio Portrait',
+			fragment:
+				'professional studio portrait photography, shot on 85mm lens, soft diffused studio lighting, clean neutral solid backdrop, sharp focus, natural realistic skin texture'
+		},
+		{
+			key: 'film',
+			labelKey: 'Film Photography',
+			fragment:
+				'analog film photography, Kodak Portra 400 film stock, warm nostalgic color tones, fine natural film grain, soft organic daylight, authentic vintage feel'
+		},
+		{
+			key: 'candid',
+			labelKey: 'Lifestyle Photo',
+			fragment:
+				'candid lifestyle portrait photography, natural window or outdoor daylight, shallow depth of field with creamy bokeh background, relaxed authentic mood, realistic photographic detail'
+		},
+		{
+			key: 'bw',
+			labelKey: 'Black & White',
+			fragment:
+				'classic black and white fine-art portrait photography, dramatic directional lighting, rich deep blacks and bright highlights, strong tonal contrast, monochrome photograph'
+		},
+		{
+			key: 'cinematic',
+			labelKey: 'Cinematic',
+			fragment:
+				'cinematic movie still photography, moody atmospheric lighting, subtle teal and warm amber color grading, shallow depth of field, subtle film grain, photorealistic cinematic look'
+		},
 		{ key: 'custom', labelKey: 'Custom', fragment: '' }
 	];
+
+	const AVATAR_PHOTO_STYLE_KEYS = ['portrait', 'film', 'candid', 'bw', 'cinematic'];
+	$: isAvatarPhotoStyle = AVATAR_PHOTO_STYLE_KEYS.includes(meta.avatar_style);
 
 	const getAvatarStyleFragment = () => {
 		if (meta.avatar_style === 'custom') {
@@ -253,7 +286,14 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 				model: modelId,
 				stream: false,
 				messages: [
-					{ role: 'system', content: AVATAR_PROMPT_EXTRACTOR_SYSTEM },
+					{
+						role: 'system',
+						content:
+							AVATAR_PROMPT_EXTRACTOR_SYSTEM +
+							(isAvatarPhotoStyle
+								? '\n- The result will be a realistic photograph: describe a photogenic real-world subject (a person with a specific look, hairstyle and clothing, or a real animal/object in a fitting real-world setting) with realistic materials and textures, not a cartoon mascot or logo emblem'
+								: '')
+					},
 					{
 						role: 'user',
 						content: `Assistant name: ${name.trim() || 'Assistant'}\nDescription: ${(data.description ?? '').trim()}\nSystem prompt:\n${persona.slice(0, 6000)}`
@@ -316,7 +356,11 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 				meta = { ...meta, avatar_prompt: prompt };
 			}
 
-			const imagePrompt = `${prompt.replace(/[.\s]+$/, '')}, ${getAvatarStyleFragment()}, square profile avatar icon, centered composition, simple clean background, high contrast, no text, no letters, no numbers, no watermark`;
+			const base = prompt.replace(/[.\s]+$/, '');
+			const style = getAvatarStyleFragment();
+			const imagePrompt = isAvatarPhotoStyle
+				? `${base}, ${style}, square profile photo, head-and-shoulders framing, sharp focus, no text, no letters, no numbers, no watermark`
+				: `${base}, ${style}, square profile avatar icon, centered composition, simple clean background, high contrast, no text, no letters, no numbers, no watermark`;
 			const result = await imageGenerations(
 				localStorage.token,
 				imagePrompt,
