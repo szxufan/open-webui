@@ -164,7 +164,12 @@ export const getImageModels = async (token: string = '') => {
 	return res;
 };
 
-export const imageGenerations = async (token: string = '', prompt: string, model?: string) => {
+export const imageGenerations = async (
+	token: string = '',
+	prompt: string,
+	model?: string,
+	size?: string
+) => {
 	let error = null;
 
 	const res = await fetch(`${IMAGES_API_BASE_URL}/generations`, {
@@ -176,7 +181,8 @@ export const imageGenerations = async (token: string = '', prompt: string, model
 		},
 		body: JSON.stringify({
 			prompt: prompt,
-			...(model ? { model } : {})
+			...(model ? { model } : {}),
+			...(size ? { size } : {})
 		})
 	})
 		.then(async (res) => {

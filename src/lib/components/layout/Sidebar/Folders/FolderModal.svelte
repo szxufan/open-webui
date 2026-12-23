@@ -386,7 +386,8 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 			const result = await imageGenerations(
 				localStorage.token,
 				imagePrompt,
-				meta.avatar_image_model || undefined
+				meta.avatar_image_model || undefined,
+				'1024x1024'
 			);
 			if (runId !== avatarRunId) return;
 			const url = result?.[0]?.url;
