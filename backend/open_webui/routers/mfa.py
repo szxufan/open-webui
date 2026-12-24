@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from open_webui.config import BROWSER_SESSION_MAX_AGE_KEY
-from open_webui.env import WEBUI_AUTH_COOKIE_SAME_SITE, WEBUI_AUTH_COOKIE_SECURE
+from open_webui.env import ENABLE_ORIGIN_CHECK, WEBUI_AUTH_COOKIE_SAME_SITE, WEBUI_AUTH_COOKIE_SECURE
 from open_webui.models.auths import (
     BearerMfaEnrollmentResponse,
     MfaChallengeForm,
@@ -107,11 +107,12 @@ async def get_mfa_status(request: Request, user=Depends(get_human_user)):
 @router.post('/challenge', response_model=MfaChallengeResponse)
 async def get_mfa_challenge(request: Request, response: Response):
     # Cookie-only bootstrap is browser-only and must not be driven cross-origin.
-    origin = request.headers.get('origin')
-    configured = await Config.get('webui.url')
-    expected = urlsplit(configured or str(request.base_url))
-    if origin != f'{expected.scheme}://{expected.netloc}':
-        raise HTTPException(403, 'Invalid request origin.')
+    if ENABLE_ORIGIN_CHECK:
+        origin = request.headers.get('origin')
+        configured = await Config.get('webui.url')
+        expected = urlsplit(configured or str(request.base_url))
+        if origin != f'{expected.scheme}://{expected.netloc}':
+            raise HTTPException(403, 'Invalid request origin.')
     token = request.cookies.get(CHALLENGE_COOKIE, '')
     try:
         _, _, _, challenge, _ = await mfa.load_challenge(token, {'enroll', 'verify', 'recover'})

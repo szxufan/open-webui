@@ -14,7 +14,12 @@ from open_webui.config import (
     BROWSER_SESSION_MAX_AGE_KEY,
     SESSION_MAX_AGE_KEY,
 )
-from open_webui.env import ENABLE_BEARER_SESSIONS, WEBUI_AUTH_COOKIE_SAME_SITE, WEBUI_AUTH_COOKIE_SECURE
+from open_webui.env import (
+    ENABLE_BEARER_SESSIONS,
+    ENABLE_ORIGIN_CHECK,
+    WEBUI_AUTH_COOKIE_SAME_SITE,
+    WEBUI_AUTH_COOKIE_SECURE,
+)
 from open_webui.models.auth_sessions import AuthSession, AuthSessions, session_deadline
 from open_webui.models.config import Config
 from open_webui.utils.auth import ALGORITHM, SESSION_SECRET, create_token, decode_token, revoke_session, verify_proof
@@ -148,6 +153,9 @@ def is_browser_request(request: HTTPConnection) -> bool:
 
 
 async def same_origin(request: HTTPConnection) -> bool:
+    # Origin enforcement is opt-in via ENABLE_ORIGIN_CHECK.
+    if not ENABLE_ORIGIN_CHECK:
+        return True
     site = request.headers.get('sec-fetch-site')
     origin = request.headers.get('origin')
     if site == 'same-origin' and origin != 'null':
