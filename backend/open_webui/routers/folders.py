@@ -75,16 +75,18 @@ async def get_folder_unread_counts(user_id: str, db: AsyncSession | None = None)
     folders = await Folders.get_folders_by_user_id(user_id, db=db)
     parent_by_id = {folder.id: folder.parent_id for folder in folders}
     unread_counts = dict.fromkeys(parent_by_id.keys(), 0)
-    direct_unread_counts = await Chats.count_unread_by_folder_ids(user_id, list(parent_by_id.keys()), db=db)
-
-    for unread_folder_id, unread_count in direct_unread_counts.items():
+    direct_unread_sets = await Chats.get_unread_chat_ids_by_folder_ids(user_id, list(parent_by_id.keys()), db=db)
+    unread_sets = {folder_id: set() for folder_id in unread_counts}
+    for unread_folder_id, chat_ids in direct_unread_sets.items():
         current_id = unread_folder_id
         seen = set()
         while current_id and current_id not in seen:
             seen.add(current_id)
-            if current_id in unread_counts:
-                unread_counts[current_id] += unread_count
+            if current_id in unread_sets:
+                unread_sets[current_id].update(chat_ids)
             current_id = parent_by_id.get(current_id)
+    for folder_id, chat_ids in unread_sets.items():
+        unread_counts[folder_id] = len(chat_ids)
 
     return unread_counts
 
@@ -176,15 +178,18 @@ async def get_folders(
         folder_list.append(folder)
 
     unread_counts = dict.fromkeys(parent_by_id.keys(), 0)
-    direct_unread_counts = await Chats.count_unread_by_folder_ids(user.id, list(parent_by_id.keys()), db=db)
-    for unread_folder_id, unread_count in direct_unread_counts.items():
+    direct_unread_sets = await Chats.get_unread_chat_ids_by_folder_ids(user.id, list(parent_by_id.keys()), db=db)
+    unread_sets = {folder_id: set() for folder_id in unread_counts}
+    for unread_folder_id, chat_ids in direct_unread_sets.items():
         current_id = unread_folder_id
         seen = set()
         while current_id and current_id not in seen:
             seen.add(current_id)
-            if current_id in unread_counts:
-                unread_counts[current_id] += unread_count
+            if current_id in unread_sets:
+                unread_sets[current_id].update(chat_ids)
             current_id = parent_by_id.get(current_id)
+    for folder_id, chat_ids in unread_sets.items():
+        unread_counts[folder_id] = len(chat_ids)
 
     shared_folders, permissions = await get_shared_folders(user, db)
     owners = await Users.get_users_by_user_ids([folder.user_id for folder in shared_folders], db=db)
@@ -1205,7 +1210,22 @@ async def delete_folder_by_id(
     folder_owner_id = folder.user_id
 
     folder_ids = await Folders.get_folder_ids_by_id_and_user_id_in_subtree(id, folder_owner_id, db=db)
-    if delete_contents and await Chats.count_chats_by_folder_ids_and_user_id(folder_ids, folder_owner_id, db=db):
+    if not folder_ids:
+        folder_ids = [id]
+
+    # A Folder used as a subagent prompt/session home cannot be deleted out from under it.
+    from open_webui.models.subagent_v2 import subagent_v2s
+
+    if await subagent_v2s.has_folder_assignments(folder_owner_id, folder_ids, db=db):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail='This Folder is used as a subagent prompt/session Folder. Reassign those subagents before deleting it.',
+        )
+    deleted_scope_ids = list(folder_ids)
+
+    if delete_contents and await Chats.count_chats_for_folder_deletion(
+        folder_ids, folder_owner_id, db=db, include_archived=True
+    ):
         chat_delete_permission = await has_permission(
             user.id, 'chat.delete', await Config.get('user.permissions'), db=db
         )
@@ -1272,6 +1292,10 @@ async def delete_folder_by_id(
                     await AccessGrants.revoke_all_access('folder', folder_id, db=db)
 
                 await Automations.clear_folder_ids(folder_owner_id, folder_ids, db=db)
+
+                await subagent_v2s.clear_deleted_folder_references(
+                    folder_owner_id, deleted_scope_ids, db=db
+                )
 
                 await publish_event(
                     request,

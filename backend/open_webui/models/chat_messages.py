@@ -29,6 +29,7 @@ from sqlalchemy import (
     cast,
     delete,
     distinct,
+    event,
     func,
     literal,
     or_,
@@ -351,6 +352,34 @@ class ChatMessageModel(BaseModel):
         return value is not False
 
 
+_AGENT_V2_IDENTITY_KEYS = frozenset({'agent_v2_identity', 'agent_v2_identity_verified'})
+
+
+def _has_agent_v2_identity(meta: Any) -> bool:
+    return isinstance(meta, dict) and not _AGENT_V2_IDENTITY_KEYS.isdisjoint(meta)
+
+
+def _trusted_agent_v2_source_identity(chat_meta: Any) -> dict | None:
+    if not isinstance(chat_meta, dict):
+        return None
+    agent_v2 = chat_meta.get('agent_v2')
+    if not isinstance(agent_v2, dict):
+        return None
+    source_identity = agent_v2.get('source_identity')
+    return source_identity if isinstance(source_identity, dict) and source_identity else None
+
+
+def _clean_agent_v2_meta(meta: dict, source_identity: dict | None) -> dict:
+    cleaned = dict(meta)
+    if source_identity is not None:
+        cleaned['agent_v2_identity'] = dict(source_identity)
+        cleaned['agent_v2_identity_verified'] = True
+    else:
+        cleaned.pop('agent_v2_identity', None)
+        cleaned.pop('agent_v2_identity_verified', None)
+    return cleaned
+
+
 # Table Operations
 
 
@@ -431,6 +460,38 @@ class ChatMessageTable:
         message_dict.setdefault('content', '')
         return message_dict
 
+    @staticmethod
+    async def _sanitize_upsert_identity(chat_id: str, user_id: str, data: dict, session: AsyncSession) -> dict:
+        if not isinstance(data, dict) or not _has_agent_v2_identity(data.get('meta')):
+            return data
+        from open_webui.models.chats import Chat
+
+        # Match the database Chat row by its owner and id, never by client-supplied message.user_id.
+        chat_meta = await session.scalar(select(Chat.meta).where(Chat.id == chat_id, Chat.user_id == user_id))
+        return {**data, 'meta': _clean_agent_v2_meta(data['meta'], _trusted_agent_v2_source_identity(chat_meta))}
+
+    @staticmethod
+    def _schedule_insert_identity_sanitization(chat_id: str, rows: list[ChatMessage], db: AsyncSession) -> None:
+        """Sanitize batch-inserted rows on the session's next flush inside the caller's transaction."""
+        if not any(_has_agent_v2_identity(row.meta) for row in rows):
+            return
+
+        sync_session = getattr(db, 'sync_session', db)
+
+        def _before_flush(session, flush_context, instances):
+            pending = [row for row in rows if _has_agent_v2_identity(row.meta)]
+            if not pending:
+                return
+            from open_webui.models.chats import Chat
+
+            with session.no_autoflush:
+                chat_meta = session.scalar(select(Chat.meta).where(Chat.id == chat_id))
+            source_identity = _trusted_agent_v2_source_identity(chat_meta)
+            for row in pending:
+                row.meta = _clean_agent_v2_meta(row.meta, source_identity)
+
+        event.listen(sync_session, 'before_flush', _before_flush, once=True)
+
     async def upsert_message(
         self,
         message_id: str,
@@ -444,6 +505,7 @@ class ChatMessageTable:
             now = int(time.time())
             # Use composite ID: {chat_id}-{message_id}
             composite_id = f'{chat_id}-{message_id}'
+            data = await self._sanitize_upsert_identity(chat_id, user_id, data, session)
 
             message = await session.get(ChatMessage, composite_id)
             if message:
@@ -480,6 +542,7 @@ class ChatMessageTable:
                 if latest is not None and row.created_at <= latest:
                     row.created_at = latest + 1
                 latest = row.created_at
+        self._schedule_insert_identity_sanitization(chat_id, rows, db)
         db.add_all(rows)
 
     async def get_message_by_id(self, id: str, db: Optional[AsyncSession] = None) -> Optional[ChatMessageModel]:

@@ -2712,6 +2712,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     # Uses lightweight column query — only fetches folder_id, not the full chat JSON blob
     chat_id = metadata.get('chat_id', None)
     folder_id = None
+    folder = None
     if user and is_saved_chat_id(chat_id):
         folder_id = await Chats.get_chat_folder_id(chat_id, user.id)
 
@@ -2729,17 +2730,28 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             if system_prompt:
                 form_data = await apply_system_prompt_to_body(system_prompt, form_data, metadata, user)
 
-        if folder and folder.data:
-            if 'files' in folder.data:
-                if metadata.get('params', {}).get('function_calling') == 'legacy':
-                    form_data['files'] = [
-                        {'type': 'folder', 'id': folder.id},
-                        *form_data.get('files', []),
-                    ]
-                else:
-                    # Native FC: skip RAG injection, builtin tools
-                    # will read folder knowledge from metadata.
-                    metadata['folder_knowledge'] = await get_owner_accessible_folder_files(folder)
+    # Subagent V2 always identifies the originating AI, including when a user continues its chat on its behalf.
+    if user and is_saved_chat_id(chat_id):
+        agent_v2_chat = await Chats.get_chat_metadata_by_id(chat_id)
+        agent_v2_meta = ((agent_v2_chat.meta or {}).get('agent_v2') or {}) if agent_v2_chat else {}
+        if agent_v2_meta.get('source_identity'):
+            from open_webui.utils.subagent_v2 import ensure_identity_system_prompt
+
+            form_data['messages'] = ensure_identity_system_prompt(
+                form_data['messages'], agent_v2_meta
+            )
+
+    if folder and folder.data:
+        if 'files' in folder.data:
+            if metadata.get('params', {}).get('function_calling') == 'legacy':
+                form_data['files'] = [
+                    {'type': 'folder', 'id': folder.id},
+                    *form_data.get('files', []),
+                ]
+            else:
+                # Native FC: skip RAG injection, builtin tools
+                # will read folder knowledge from metadata.
+                metadata['folder_knowledge'] = await get_owner_accessible_folder_files(folder)
 
     # Model "Knowledge" handling
     user_message = get_last_user_message(form_data['messages'])

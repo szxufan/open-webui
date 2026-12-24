@@ -34,7 +34,8 @@
 		knowledge: null,
 		prompts: null,
 		skills: null,
-		tools: null
+		tools: null,
+		'subagent-v2': null
 	});
 	setContext<WorkspaceContext>('workspace', { workspaceCounts });
 
@@ -45,7 +46,10 @@
 		loadWorkspaceCounts();
 	}
 
-	$: activeWorkspaceSection = $pageUrl.pathname.split('/')[2] ?? '';
+	$: activeWorkspaceSection =
+		$pageUrl.pathname.split('/')[2] === 'subagents-v2'
+			? 'subagent-v2'
+			: ($pageUrl.pathname.split('/')[2] ?? '');
 
 	const getCount = (res: any) => res?.total ?? (Array.isArray(res) ? res.length : null);
 	const formatCount = (count: number | null) => formatNumber(count ?? 0);
@@ -78,7 +82,8 @@
 			knowledge: getCount(knowledgeRes),
 			prompts: getCount(promptRes),
 			skills: getCount(skillRes),
-			tools: getCount(toolRes)
+			tools: getCount(toolRes),
+			'subagent-v2': null
 		});
 	};
 
@@ -102,6 +107,11 @@
 			) {
 				goto('/', { replaceState: true });
 			} else if ($pageUrl.pathname.includes('/skills') && !$user?.permissions?.workspace?.skills) {
+				goto('/', { replaceState: true });
+			} else if (
+				$pageUrl.pathname.includes('/subagents-v2') &&
+				!($user?.permissions?.features?.subagents ?? true)
+			) {
 				goto('/', { replaceState: true });
 			}
 		}
@@ -256,6 +266,21 @@
 									>
 										{formatCount($workspaceCounts.tools)}
 									</span>
+								</a>
+							{/if}
+
+							{#if $user?.role === 'admin' || ($user?.permissions?.features?.subagents ?? true)}
+								<a
+									draggable="false"
+									data-sveltekit-keepfocus
+									aria-current={activeWorkspaceSection === 'subagent-v2' ? 'page' : null}
+									class="min-w-fit px-1 text-sm inline-flex items-center gap-1 {activeWorkspaceSection ===
+									'subagent-v2'
+										? 'text-base-900 dark:text-base-100'
+										: 'text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition select-none"
+									href="/workspace/subagents-v2"
+								>
+									<span>协作子代理</span>
 								</a>
 							{/if}
 						</div>

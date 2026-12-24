@@ -26,6 +26,7 @@
 	import ProfileImage from './ProfileImage.svelte';
 	import ProfilePreview from '$lib/components/channel/Messages/Message/ProfilePreview.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
+	import Emoji from '$lib/components/common/Emoji.svelte';
 	import FileItem from '$lib/components/common/FileItem.svelte';
 	import Markdown from './Markdown.svelte';
 	import Image from '$lib/components/common/Image.svelte';
@@ -77,7 +78,20 @@
 
 	let message = { ...history.messages[messageId] };
 	$: displayContent = stripTurnTimePrefix(message?.content ?? '');
-	$: authorId = message.user_id || message.user?.id || user?.id;
+	$: rawSourceIdentity = message?.meta?.agent_v2_identity;
+	$: sourceIdentity =
+		message?.meta?.agent_v2_identity_verified &&
+		rawSourceIdentity &&
+		typeof rawSourceIdentity === 'object' &&
+		typeof rawSourceIdentity.folder_id === 'string' &&
+		rawSourceIdentity.folder_id.trim() !== '' &&
+		typeof rawSourceIdentity.folder_name === 'string' &&
+		rawSourceIdentity.folder_name.trim() !== ''
+			? rawSourceIdentity
+			: null;
+	$: authorId = sourceIdentity
+		? `folder:${sourceIdentity.folder_id}`
+		: message.user_id || message.user?.id || user?.id;
 	$: author =
 		message.user?.id === authorId
 			? message.user
@@ -86,8 +100,15 @@
 				: user?.id === authorId
 					? user
 					: null;
-	$: isOwn = Boolean($_user?.id && authorId === $_user.id);
-	$: authorName = author?.name || $i18n.t('Unknown User');
+	$: isOwn = !sourceIdentity && Boolean($_user?.id && authorId === $_user.id);
+	$: authorName = sourceIdentity?.folder_name || author?.name || $i18n.t('Unknown User');
+	$: sourceIconImage =
+		sourceIdentity?.profile_image_url ||
+		(typeof sourceIdentity?.icon === 'string' &&
+		/^(https?:\/\/|data:image\/|\/)/.test(sourceIdentity.icon)
+			? sourceIdentity.icon
+			: '');
+	$: sourceIconText = (sourceIdentity?.folder_name || '').slice(0, 1);
 	$: if (history.messages) {
 		const source = history.messages[messageId];
 		if (source) {
@@ -172,13 +193,26 @@
 			<!-- LICENSE covers this Open WebUI fallback logo.
 			Do not alter, remove, obscure, or replace it except as LICENSE permits:
 			https://docs.openwebui.com/license. -->
-			<ProfilePreview user={{ id: authorId, name: authorName }}>
-				<ProfileImage
-					src={authorId
-						? `${WEBUI_API_BASE_URL}/users/${authorId}/profile/image`
-						: `${WEBUI_BASE_URL}/static/favicon.png`}
-					className={'size-6 user-message-profile-image'}
-				/>
+			<ProfilePreview user={sourceIdentity ? null : { id: authorId, name: authorName }}>
+				{#if sourceIdentity && !sourceIconImage}
+					<div
+						class="flex size-6 items-center justify-center rounded-full bg-base-100 text-xs text-base-600 dark:bg-base-850 dark:text-base-300"
+					>
+						{#if sourceIdentity.icon}
+							<Emoji shortCode={sourceIdentity.icon} className="size-4" />
+						{:else}
+							{sourceIconText}
+						{/if}
+					</div>
+				{:else}
+					<ProfileImage
+						src={sourceIconImage ||
+							(authorId && !sourceIdentity
+								? `${WEBUI_API_BASE_URL}/users/${authorId}/profile/image`
+								: `${WEBUI_BASE_URL}/static/favicon.png`)}
+						className={'size-6 user-message-profile-image'}
+					/>
+				{/if}
 			</ProfilePreview>
 		</div>
 	{/if}

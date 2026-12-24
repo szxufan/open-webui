@@ -2123,16 +2123,16 @@ class ChatTable:
             result = await session.execute(select(Chat.pinned).filter_by(id=id, user_id=user_id))
             return result.first()
 
-    async def count_unread_by_folder_ids(
+    async def get_unread_chat_ids_by_folder_ids(
         self,
         user_id: str,
         folder_ids: list[str],
         db: AsyncSession | None = None,
-    ) -> dict[str, int]:
-        """Count unread or approval-pending chats for folder notification badges."""
+    ) -> dict[str, set[str]]:
+        """Unread and approval-pending chat ID sets using the same visibility as Folder chat lists."""
+        result_sets: dict[str, set[str]] = {folder_id: set() for folder_id in folder_ids}
         if not folder_ids:
-            return {}
-
+            return result_sets
         unfinished_assistant = (
             select(ChatMessage.id)
             .where(ChatMessage.chat_id == Chat.id)
@@ -2140,38 +2140,45 @@ class ChatTable:
             .where(ChatMessage.done.is_(False))
             .exists()
         )
-
         async with get_async_db_context(db) as session:
-            result = await session.execute(
-                select(Chat.folder_id, func.count(Chat.id))
-                .where(
-                    Chat.user_id == user_id,
-                    Chat.folder_id.in_(folder_ids),
-                    Chat.archived == False,
-                    Chat.updated_at > func.coalesce(Chat.last_read_at, 0),
-                    ~unfinished_assistant,
+            for folder_id in folder_ids:
+                visibility = await self._folder_chat_visibility_condition([folder_id], user_id, db=session)
+                unread_result = await session.execute(
+                    select(Chat.id).where(
+                        Chat.user_id == user_id,
+                        Chat.archived.is_(False),
+                        visibility,
+                        Chat.updated_at > func.coalesce(Chat.last_read_at, 0),
+                        ~unfinished_assistant,
+                    )
                 )
-                .group_by(Chat.folder_id)
-            )
-            counts = {folder_id: count for folder_id, count in result.all() if folder_id}
-            result = await session.execute(
-                select(Chat.folder_id, Chat.id, ChatMessage.output)
-                .join(ChatMessage, ChatMessage.chat_id == Chat.id)
-                .where(
-                    Chat.user_id == user_id,
-                    Chat.folder_id.in_(folder_ids),
-                    Chat.archived == False,
-                    ChatMessage.role == 'assistant',
-                    ChatMessage.done.is_(False),
+                unread_ids = set(unread_result.scalars().all())
+                pending_result = await session.execute(
+                    select(Chat.id, ChatMessage.output)
+                    .join(ChatMessage, ChatMessage.chat_id == Chat.id)
+                    .where(
+                        Chat.user_id == user_id,
+                        Chat.archived.is_(False),
+                        visibility,
+                        ChatMessage.role == 'assistant',
+                        ChatMessage.done.is_(False),
+                    )
                 )
-            )
-            # Unfinished chats are excluded above; count each approval-pending chat once.
-            pending_chats = {
-                (folder_id, chat_id) for folder_id, chat_id, output in result.all() if has_pending_tool_approval(output)
-            }
-            for folder_id, _ in pending_chats:
-                counts[folder_id] = counts.get(folder_id, 0) + 1
-            return counts
+                pending_ids = {
+                    chat_id for chat_id, output in pending_result.all() if has_pending_tool_approval(output)
+                }
+                result_sets[folder_id] = unread_ids | pending_ids
+        return result_sets
+
+    async def count_unread_by_folder_ids(
+        self,
+        user_id: str,
+        folder_ids: list[str],
+        db: AsyncSession | None = None,
+    ) -> dict[str, int]:
+        """Count unread or approval-pending chats for folder notification badges."""
+        chat_sets = await self.get_unread_chat_ids_by_folder_ids(user_id, folder_ids, db=db)
+        return {folder_id: len(ids) for folder_id, ids in chat_sets.items()}
 
     async def get_in_progress_chats(
         self, user_id: str, folder_ids: list[str], db: AsyncSession | None = None
@@ -2496,6 +2503,26 @@ class ChatTable:
             bodies = await self._search_bodies(session, Chat.id.in_(ids), Chat.user_id == user_id)
             return {id: chat_search_snippet(body, search_text) for id, body in bodies.items()}
 
+    async def _folder_chat_visibility_condition(
+        self, folder_ids: list[str], user_id: str, db: AsyncSession | None = None
+    ):
+        from open_webui.models.subagent_v2 import SubagentV2Session
+        from open_webui.utils.subagent_v2 import get_source_shared_chat_query
+
+        shared_query = await get_source_shared_chat_query(user_id, folder_ids, db=db)
+        target_session_ids = select(SubagentV2Session.chat_id).where(
+            SubagentV2Session.user_id == user_id,
+            SubagentV2Session.target_folder_id.in_(folder_ids),
+        )
+        return or_(
+            and_(
+                Chat.folder_id.in_(folder_ids),
+                Chat.meta['internal'].as_boolean().is_not(True),
+            ),
+            and_(Chat.folder_id.in_(folder_ids), Chat.id.in_(target_session_ids)),
+            Chat.id.in_(shared_query),
+        )
+
     async def get_chats_by_folder_id_and_user_id(
         self,
         folder_id: str,
@@ -2507,11 +2534,12 @@ class ChatTable:
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
         async with get_async_db_context(db) as session:
+            visibility = await self._folder_chat_visibility_condition([folder_id], user_id, db=session)
             stmt = (
                 select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at)
-                .filter_by(folder_id=folder_id, user_id=user_id)
+                .filter_by(user_id=user_id)
                 .filter_by(archived=False)
-                .where(Chat.meta['internal'].as_boolean().is_not(True))
+                .where(visibility)
             )
             stmt = stmt.order_by(*chat_list_order(sort_by, sort_dir))
 
@@ -2914,11 +2942,12 @@ class ChatTable:
         self, folder_ids: list[str], user_id: str, db: AsyncSession | None = None
     ) -> list[ChatModel]:
         async with get_async_db_context(db) as session:
+            visibility = await self._folder_chat_visibility_condition(folder_ids, user_id, db=session)
             stmt = (
                 select(Chat)
-                .filter(Chat.folder_id.in_(folder_ids), Chat.user_id == user_id)
+                .filter(Chat.user_id == user_id)
                 .filter_by(archived=False)
-                .where(Chat.meta['internal'].as_boolean().is_not(True))
+                .where(visibility)
                 .order_by(Chat.updated_at.desc())
             )
 
@@ -2980,15 +3009,39 @@ class ChatTable:
                 for chat in all_chats
             ]
 
+    async def count_chats_for_folder_deletion(
+        self,
+        folder_ids: list[str],
+        user_id: str,
+        db: AsyncSession | None = None,
+        include_archived: bool = True,
+    ) -> int:
+        """Count physical Folder chats (including internal/archived children) for delete permission checks."""
+        if not folder_ids:
+            return 0
+        async with get_async_db_context(db) as session:
+            stmt = select(func.count(Chat.id)).where(Chat.user_id == user_id, Chat.folder_id.in_(folder_ids))
+            if not include_archived:
+                stmt = stmt.where(Chat.archived.is_(False))
+            result = await session.execute(stmt)
+            return result.scalar() or 0
+
     async def count_chats_by_folder_ids_and_user_id(
-        self, folder_ids: list[str], user_id: str, db: AsyncSession | None = None
+        self,
+        folder_ids: list[str],
+        user_id: str,
+        db: AsyncSession | None = None,
+        include_archived: bool = False,
     ) -> int:
         if not folder_ids:
             return 0
 
         async with get_async_db_context(db) as session:
-            stmt = select(func.count(Chat.id)).filter(Chat.user_id == user_id, Chat.folder_id.in_(folder_ids))
-            result = await session.execute(stmt.where(Chat.meta['internal'].as_boolean().is_not(True)))
+            visibility = await self._folder_chat_visibility_condition(folder_ids, user_id, db=session)
+            stmt = select(func.count(Chat.id)).filter(Chat.user_id == user_id).where(visibility)
+            if not include_archived:
+                stmt = stmt.filter(Chat.archived.is_(False))
+            result = await session.execute(stmt)
             count = result.scalar()
 
             log.info("Count of chats for folders '%s': %s", folder_ids, count)
@@ -3004,6 +3057,9 @@ class ChatTable:
                 await session.execute(
                     delete(ChatViewState).where(ChatViewState.chat_id.in_(select(Chat.id).filter_by(id=id)))
                 )
+                from open_webui.models.subagent_v2 import SubagentV2Session
+
+                await session.execute(delete(SubagentV2Session).filter_by(chat_id=id))
                 await session.execute(delete(Chat).filter_by(id=id))
                 await session.commit()
                 await emit_changes(recipients)
@@ -3028,6 +3084,9 @@ class ChatTable:
                         ChatViewState.chat_id.in_(select(Chat.id).filter_by(id=id, user_id=user_id))
                     )
                 )
+                from open_webui.models.subagent_v2 import SubagentV2Session
+
+                await session.execute(delete(SubagentV2Session).filter_by(chat_id=id, user_id=user_id))
                 await session.execute(delete(Chat).filter_by(id=id, user_id=user_id))
                 await session.commit()
                 await emit_changes(recipients)
@@ -3059,6 +3118,9 @@ class ChatTable:
                 await session.execute(
                     delete(ChatViewState).where(ChatViewState.chat_id.in_(select(Chat.id).filter_by(user_id=user_id)))
                 )
+                from open_webui.models.subagent_v2 import SubagentV2Session
+
+                await session.execute(delete(SubagentV2Session).filter_by(user_id=user_id))
                 await session.execute(delete(Chat).filter_by(user_id=user_id))
                 await session.commit()
                 await emit_changes(recipients)
@@ -3099,6 +3161,9 @@ class ChatTable:
                     )
                 )
                 await session.execute(delete(ChatViewState).where(ChatViewState.chat_id.in_(chat_ids_stmt)))
+                from open_webui.models.subagent_v2 import SubagentV2Session
+
+                await session.execute(delete(SubagentV2Session).where(SubagentV2Session.chat_id.in_(chat_ids_stmt)))
                 await session.execute(delete(Chat).where(Chat.id.in_(chat_ids_stmt)))
                 await session.commit()
                 await emit_changes(recipients)

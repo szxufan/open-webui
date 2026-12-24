@@ -50,6 +50,10 @@ from open_webui.models.files import Files
 from open_webui.models.groups import Groups
 from open_webui.models.tools import Tools
 from open_webui.models.users import UserModel, Users
+from open_webui.tools.subagent_v2 import (
+    communicate_with_subagent,
+    list_subagent_sessions,
+)
 from open_webui.tools.builtin import (
     ask_user,
     delegate_task,
@@ -997,6 +1001,19 @@ async def get_builtin_tools(
         if not getattr(request.state, 'subagent', False):
             builtin_functions.extend([delegate_task, timer])
 
+    # Subagent V2 has its own per-user configuration and does not depend on subagents.enable.
+    metadata = extra_params.get('__metadata__') or {}
+    subagent_v2_chat_id = metadata.get('chat_id') or extra_params.get('__chat_id__')
+    if (
+        is_builtin_tool_enabled('subagents')
+        and is_saved_chat_id(subagent_v2_chat_id)
+        and await has_user_permission('subagents')
+    ):
+        from open_webui.utils.subagent_v2 import can_use_subagent_v2
+
+        if await can_use_subagent_v2(subagent_v2_chat_id, user.get('id', '')):
+            builtin_functions.extend([list_subagent_sessions, communicate_with_subagent])
+
     # Add memory tools when memory is enabled and the model allows this builtin category.
     if (
         is_builtin_tool_enabled('memory')
@@ -1217,6 +1234,25 @@ async def _build_builtin_tools(
                 spec['description'] += f' Available models: {JSONCodec.dumps(subagent_models)}'
             else:
                 properties.pop('model_id', None)
+
+        if func.__name__ in ('communicate_with_subagent', 'list_subagent_sessions') and user.get('id'):
+            from open_webui.utils.subagent_v2 import get_subagent_v2_tool_targets
+
+            targets = await get_subagent_v2_tool_targets(
+                request,
+                UserModel(**user),
+                extra_params.get('__chat_id__') or (extra_params.get('__metadata__') or {}).get('chat_id'),
+            )
+            subagent_id_schema = spec.get('parameters', {}).get('properties', {}).get('subagent_id')
+            if subagent_id_schema is not None:
+                subagent_id_schema['enum'] = [target['id'] for target in targets]
+            if func.__name__ == 'communicate_with_subagent':
+                available = [target for target in targets if target['allowed']]
+                spec['description'] += (
+                    f' Callable targets: {JSONCodec.dumps(available, ensure_ascii=False)}'
+                    if available
+                    else ' There are currently no callable targets for this Folder.'
+                )
 
         tools_dict[func.__name__] = {
             'tool_id': f'builtin:{func.__name__}',

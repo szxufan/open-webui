@@ -214,9 +214,11 @@ async def has_upcoming_reply(request: Request, user_id: str, chat_id: str, messa
     # Replies after its report run as other tasks.
     for child in await Chats.get_children_by_parent_id(chat_id, user_id):
         meta = child.meta or {}
-        if meta.get('type') == 'subagent' and meta.get('delegation_id') in await list_run_ids_by_item_id(
-            request.app.state.redis, child.id
-        ):
+        run_ids = await list_run_ids_by_item_id(request.app.state.redis, child.id)
+        is_agent_v2 = isinstance(meta.get('agent_v2'), dict) and any(
+            str(run_id).startswith('agent-v2-') for run_id in run_ids
+        )
+        if meta.get('type') == 'subagent' and (is_agent_v2 or meta.get('delegation_id') in run_ids):
             return True
     if await list_processes(request.app.state.redis, chat_id):
         return True

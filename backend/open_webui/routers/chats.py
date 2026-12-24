@@ -263,16 +263,18 @@ async def get_folder_unread_counts(user_id: str, db: AsyncSession | None = None)
     user_folders = await Folders.get_folders_by_user_id(user_id, db=db)
     parent_by_id = {folder.id: folder.parent_id for folder in user_folders}
     unread_counts = dict.fromkeys(parent_by_id.keys(), 0)
-    direct_unread_counts = await Chats.count_unread_by_folder_ids(user_id, list(parent_by_id.keys()), db=db)
-
-    for unread_folder_id, unread_count in direct_unread_counts.items():
+    direct_unread_sets = await Chats.get_unread_chat_ids_by_folder_ids(user_id, list(parent_by_id.keys()), db=db)
+    unread_sets = {folder_id: set() for folder_id in unread_counts}
+    for unread_folder_id, chat_ids in direct_unread_sets.items():
         current_id = unread_folder_id
         seen = set()
         while current_id and current_id not in seen:
             seen.add(current_id)
-            if current_id in unread_counts:
-                unread_counts[current_id] += unread_count
+            if current_id in unread_sets:
+                unread_sets[current_id].update(chat_ids)
             current_id = parent_by_id.get(current_id)
+    for folder_id, chat_ids in unread_sets.items():
+        unread_counts[folder_id] = len(chat_ids)
 
     return unread_counts
 

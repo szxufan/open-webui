@@ -197,6 +197,7 @@ from open_webui.routers import (
     scim,
     search,
     skills,
+    subagent_v2,
     system_model,
     tasks,
     teams,
@@ -836,6 +837,7 @@ app.include_router(prompts.router, prefix='/api/v1/prompts', tags=['prompts'])
 app.include_router(tools.router, prefix='/api/v1/tools', tags=['tools'])
 app.include_router(mcp.router, prefix='/api/v1/mcp', tags=['mcp'])
 app.include_router(skills.router, prefix='/api/v1/skills', tags=['skills'])
+app.include_router(subagent_v2.router, prefix='/api/v2/subagents', tags=['subagent-v2'])
 
 app.include_router(memories.router, prefix='/api/v1/memories', tags=['memories'])
 app.include_router(folders.router, prefix='/api/v1/folders', tags=['folders'])
@@ -1418,6 +1420,12 @@ async def chat_completion(
 
                     # Build the full history upfront with ALL assistant placeholders
                     user_message = metadata.get('user_message') or {}
+                    from open_webui.utils.subagent_v2 import prepare_new_chat_user_message
+
+                    user_message = prepare_new_chat_user_message(
+                        user_message, server_internal=bool(getattr(request.state, 'internal', False))
+                    )
+                    metadata['user_message'] = user_message
                     user_message_id = user_message.get('id') if user_message else None
 
                     history_messages = {}
@@ -1573,6 +1581,23 @@ async def chat_completion(
                         raise HTTPException(status_code=404, detail=ERROR_MESSAGES.NOT_FOUND)
 
                     user_message = metadata.get('user_message') or {}
+                    agent_v2_meta = (existing_chat.meta or {}).get('agent_v2') if existing_chat else None
+                    from open_webui.utils.subagent_v2 import prepare_chat_turn_user_message
+
+                    user_message = await prepare_chat_turn_user_message(
+                        existing_chat,
+                        user_message,
+                        server_internal=bool(getattr(request.state, 'internal', False)),
+                        user_id=user.id,
+                    )
+                    metadata['user_message'] = user_message
+                    if user_message.get('id'):
+                        stored_user_message = await Chats.get_message_by_id_and_message_id(chat_id, user_message['id'])
+                        if stored_user_message and stored_user_message.get('role') == 'user':
+                            if (stored_user_message.get('meta') or {}) != (user_message.get('meta') or {}):
+                                await Chats.upsert_message_to_chat_by_id_and_message_id(
+                                    chat_id, user_message['id'], {'meta': user_message.get('meta') or {}}
+                                )
                     assistant_message_id = metadata.get('assistant_message_id')
                     if (
                         queue
@@ -1602,7 +1627,13 @@ async def chat_completion(
                             raise HTTPException(status_code=400, detail='Invalid response ID.')
                         metadata['user_message_id'] = message.get('parentId')
                     else:
-                        turn = await Chats.insert_chat_turn(chat_id, user, user_message, message_ids)
+                        if agent_v2_meta:
+                            from open_webui.utils.subagent_v2 import get_chat_turn_lock
+
+                            async with get_chat_turn_lock(chat_id):
+                                turn = await Chats.insert_chat_turn(chat_id, user, user_message, message_ids)
+                        else:
+                            turn = await Chats.insert_chat_turn(chat_id, user, user_message, message_ids)
                         event_emitter = await get_event_emitter(
                             {**metadata, 'message_id': turn['currentId']}, update_db=False
                         )
