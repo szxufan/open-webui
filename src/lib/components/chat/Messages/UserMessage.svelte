@@ -7,8 +7,8 @@
 	import { toast } from 'svelte-sonner';
 	import { tick, getContext, onMount } from 'svelte';
 
-	import { settings } from '$lib/stores';
-	import { user as _user } from '$lib/stores';
+	import { folders, settings, user as _user } from '$lib/stores';
+	import { folderStates, loadFolderDetails } from '$lib/stores/folderStates';
 	import {
 		copyToClipboard as _copyToClipboard,
 		formatMessageTimestamp,
@@ -102,7 +102,16 @@
 					: null;
 	$: isOwn = !sourceIdentity && Boolean($_user?.id && authorId === $_user.id);
 	$: authorName = sourceIdentity?.folder_name || author?.name || $i18n.t('Unknown User');
+	$: sourceFolderId = sourceIdentity?.folder_id ?? '';
+	$: if (sourceFolderId && typeof localStorage !== 'undefined') {
+		loadFolderDetails(localStorage.token, sourceFolderId).catch(() => null);
+	}
+	$: sourceFolder = sourceFolderId
+		? ($folderStates[sourceFolderId]?.details ??
+			(($folders as any[]) ?? []).find((folder) => folder.id === sourceFolderId))
+		: null;
 	$: sourceIconImage =
+		sourceFolder?.meta?.avatar_url ||
 		sourceIdentity?.profile_image_url ||
 		(typeof sourceIdentity?.icon === 'string' &&
 		/^(https?:\/\/|data:image\/|\/)/.test(sourceIdentity.icon)

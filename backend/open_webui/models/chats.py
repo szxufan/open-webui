@@ -2506,21 +2506,19 @@ class ChatTable:
     async def _folder_chat_visibility_condition(
         self, folder_ids: list[str], user_id: str, db: AsyncSession | None = None
     ):
+        """Folder chats plus V2 sessions physically saved in their target folder only."""
         from open_webui.models.subagent_v2 import SubagentV2Session
-        from open_webui.utils.subagent_v2 import get_source_shared_chat_query
 
-        shared_query = await get_source_shared_chat_query(user_id, folder_ids, db=db)
         target_session_ids = select(SubagentV2Session.chat_id).where(
             SubagentV2Session.user_id == user_id,
             SubagentV2Session.target_folder_id.in_(folder_ids),
         )
-        return or_(
-            and_(
-                Chat.folder_id.in_(folder_ids),
+        return and_(
+            Chat.folder_id.in_(folder_ids),
+            or_(
                 Chat.meta['internal'].as_boolean().is_not(True),
+                Chat.id.in_(target_session_ids),
             ),
-            and_(Chat.folder_id.in_(folder_ids), Chat.id.in_(target_session_ids)),
-            Chat.id.in_(shared_query),
         )
 
     async def get_chats_by_folder_id_and_user_id(

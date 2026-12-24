@@ -223,8 +223,10 @@ def _is_image_entry(item: Any) -> bool:
         return item.startswith('data:image/') or bool(re.search(r'\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$', item, re.I))
     if not isinstance(item, dict):
         return False
+    if item.get('type') in ('image', 'image_url', 'input_image'):
+        return True
     content_type = str(item.get('content_type') or item.get('mime_type') or '')
-    return item.get('type') == 'image' or content_type.startswith('image/') or _is_image_entry(_entry_url(item) or '')
+    return content_type.startswith('image/') or _is_image_entry(_entry_url(item) or '')
 
 
 def _image_url_from_part(part: Any) -> str | None:
@@ -286,20 +288,31 @@ def _collect_message_image_urls(message: dict | None) -> list[str]:  # noqa: C90
     return urls[:16]
 
 
-def _user_content_for_model(text: str, input_files: list[dict] | None) -> str | list[dict]:
+def image_url_hint(input_files: list[dict] | None) -> str:
+    urls = list(
+        dict.fromkeys(
+            url
+            for item in (input_files or [])
+            if _is_image_entry(item) and (url := _entry_url(item)) and not url.startswith('data:')
+        )
+    )
+    if not urls:
+        return ''
+    return (
+        '\n\nAttached image URLs (pass these to image-editing tools such as image_urls when editing):\n'
+        + '\n'.join(f'- {url}' for url in urls)
+    )
+
+
+def _user_content_for_model(text: Any, input_files: list[dict] | None) -> str | list[dict]:
     images = [item for item in (input_files or []) if _is_image_entry(item) and _entry_url(item)]
     if not images:
         return text
+    if not isinstance(text, str):
+        text = get_content_from_message({'content': text}) or ''
     urls = [_entry_url(item) for item in images if _entry_url(item)]
-    non_data_urls = [url for url in urls if not url.startswith('data:')]
-    tool_refs = (
-        '\n\nAttached image URLs (pass these to image-editing tools such as image_urls when editing):\n'
-        + '\n'.join(f'- {url}' for url in non_data_urls)
-        if non_data_urls
-        else ''
-    )
     return [
-        {'type': 'text', 'text': text + tool_refs},
+        {'type': 'text', 'text': text + image_url_hint(images)},
         *[{'type': 'image_url', 'image_url': {'url': url}} for url in urls],
     ]
 
@@ -329,6 +342,17 @@ async def store_image_url(request: Any, url: str, metadata: dict, user: UserMode
     return await store_tool_result_image(request, url, metadata, user)
 
 
+def _matches_file_id(item: dict, file_id: str) -> bool:
+    if str(item.get('id') or '') == file_id:
+        return True
+    url = _entry_url(item) or ''
+    if not url:
+        return False
+    if url == file_id:
+        return True
+    return bool(re.search(rf'/api/v1/files/{re.escape(file_id)}(?:[/?#]|$)', url))
+
+
 async def resolve_input_files(  # noqa: C901 - resolves attached and user-owned inputs
     request: Any,
     user: UserModel,
@@ -349,14 +373,7 @@ async def resolve_input_files(  # noqa: C901 - resolves attached and user-owned 
     resolved: list[dict] = []
     seen: set[str] = set()
     for file_id in dict.fromkeys(str(item).strip() for item in (file_ids or []) if str(item).strip()):
-        match = next(
-            (
-                item
-                for item in candidates
-                if str(item.get('id') or '') == file_id or file_id in str(_entry_url(item) or '')
-            ),
-            None,
-        )
+        match = next((item for item in candidates if _matches_file_id(item, file_id)), None)
         if match is None:
             file_row = await Files.get_file_by_id(file_id)
             if file_row and file_row.user_id == user.id:
@@ -441,13 +458,14 @@ def ensure_identity_system_prompt(messages: list[dict], agent_meta: dict) -> lis
 def build_source_identity(folder: Any, source_chat: Any, source_model_id: str | None = None) -> dict:
     meta = folder.meta if isinstance(folder.meta, dict) else {}
     icon = meta.get('icon') if isinstance(meta.get('icon'), str) else None
+    avatar_url = meta.get('avatar_url') if isinstance(meta.get('avatar_url'), str) else None
     models = (source_chat.chat or {}).get('models') or []
     model_id = source_model_id or (models[0] if models else None)
     return {
         'folder_id': folder.id,
         'folder_name': folder.name,
         'icon': icon,
-        'profile_image_url': _icon_url(icon),
+        'profile_image_url': _icon_url(avatar_url) or _icon_url(icon),
         'source_chat_id': source_chat.id,
         'model_id': model_id,
     }

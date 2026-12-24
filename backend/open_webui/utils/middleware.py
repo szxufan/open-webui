@@ -2486,8 +2486,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     user_message_id = metadata.get('user_message_id')
     pending_assistant_message = None
     chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
+    is_agent_v2_chat = bool(chat and (chat.meta or {}).get('agent_v2'))
     agent_v2_features = getattr(request.state, 'subagent_v2_features', None)
-    if agent_v2_features is None and chat and user and ((chat.meta or {}).get('agent_v2')):
+    if agent_v2_features is None and is_agent_v2_chat and user:
         from open_webui.utils.subagent_v2 import get_agent_features_for_chat
 
         agent_v2_features = await get_agent_features_for_chat(chat.meta, chat.user_id or user.id)
@@ -2564,6 +2565,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 if message.get('role') == 'user' and (image_files or media_files):
                     text_content = message.get('content', '')
                     if isinstance(text_content, str):
+                        if is_agent_v2_chat and image_files:
+                            from open_webui.utils.subagent_v2 import image_url_hint
+
+                            hint = image_url_hint(image_files)
+                            if hint and 'Attached image URLs' not in text_content:
+                                text_content += hint
                         message['content'] = [
                             {'type': 'text', 'text': text_content},
                             *[

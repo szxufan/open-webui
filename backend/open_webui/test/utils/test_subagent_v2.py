@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from open_webui.internal.db import Base
@@ -238,12 +239,32 @@ async def test_new_session_is_saved_with_source_identity_and_target_folder(env, 
     assert '/api/v1/files/source-img/content' in image_parts[0]['text']
     assert image_parts[1]['image_url']['url'] == '/api/v1/files/source-img/content'
     assert captured['form'].folder_id == 'FB'
+    assert captured['form'].chat['models'] == ['worker']
+    assert 'Research Group' in captured['form'].chat['params']['system']
+    assert 'not to a human user' in captured['form'].chat['params']['system']
     user_message = captured['form'].chat['history']['messages'][
         next(iter(captured['form'].chat['history']['messages']))
     ]
     assert user_message['files'][0]['url'] == '/api/v1/files/source-img/content'
     assert user_message['meta']['agent_v2_identity']['folder_name'] == 'Research Group'
+    assert user_message['meta']['agent_v2_identity']['icon'] == '🧭'
+    assert captured['meta']['agent_v2']['source_folder_id'] == 'FA'
     assert captured['meta']['parent_message_id'] == 'source-assistant'
+    assert captured['meta']['agent_v2']['features'] == {
+        'web_search': False,
+        'image_generation': False,
+        'video_generation': False,
+        'code_interpreter': False,
+    }
+
+    row = (await env.session.execute(select(SubagentV2Session))).scalar_one()
+    assert row.user_id == USER
+    assert row.source_folder_id == 'FA'
+    assert row.target_folder_id == 'FB'
+    assert row.chat_id == captured['chat_id']
+    assert row.status == 'running'
+    assert ('user-1', 'FB', captured['chat_id']) in env.notifications
+    assert ('user-1', 'FA', captured['chat_id']) in env.notifications
 
 
 @pytest.mark.asyncio
@@ -958,3 +979,74 @@ async def test_resolve_file_ids_attached_and_owned_and_rejects_foreign_file(env,
         await runtime.resolve_input_files(
             env.request, SimpleNamespace(id=USER), 'source-chat', {}, ['foreign-file'], None
         )
+
+
+@pytest.mark.asyncio
+async def test_resolve_file_ids_match_exact_id_not_prefix(env, monkeypatch):
+    async def get_map(chat_id):
+        return {
+            'm': {
+                'files': [
+                    {'id': 'img-10', 'type': 'image', 'url': '/api/v1/files/img-10/content'},
+                    {'id': 'img-1', 'type': 'image', 'url': '/api/v1/files/img-1/content'},
+                ]
+            }
+        }
+
+    monkeypatch.setattr(runtime.Chats, 'get_messages_map_by_chat_id', get_map)
+    resolved = await runtime.resolve_input_files(
+        env.request, SimpleNamespace(id=USER), 'source-chat', {}, ['img-1'], None
+    )
+    assert [entry['id'] for entry in resolved] == ['img-1']
+
+
+def test_image_url_hint_lists_non_data_image_urls_once():
+    files = [
+        {'type': 'image', 'url': '/api/v1/files/a/content'},
+        {'type': 'image', 'url': 'data:image/png;base64,AAAA'},
+        {'type': 'file', 'url': '/api/v1/files/doc/content'},
+        {'type': 'image_url', 'image_url': {'url': '/api/v1/files/b/content'}},
+        {'type': 'image', 'url': '/api/v1/files/a/content'},
+    ]
+    hint = runtime.image_url_hint(files)
+    assert '/api/v1/files/a/content' in hint
+    assert '/api/v1/files/b/content' in hint
+    assert 'data:image' not in hint
+    assert '/api/v1/files/doc/content' not in hint
+    assert hint.count('/api/v1/files/a/content') == 1
+    assert runtime._is_image_entry({'type': 'input_image', 'image_url': '/api/v1/files/c/content'})
+    assert not runtime._is_image_entry({'type': 'file', 'url': '/api/v1/files/doc/content'})
+
+
+def test_user_content_for_model_handles_list_content_and_hint():
+    content = runtime._user_content_for_model(
+        [
+            {'type': 'text', 'text': 'look'},
+            {'type': 'image_url', 'image_url': {'url': '/api/v1/files/old/content'}},
+        ],
+        [{'type': 'image', 'url': '/api/v1/files/new/content'}],
+    )
+    assert isinstance(content, list)
+    assert content[0]['type'] == 'text'
+    assert 'look' in content[0]['text']
+    assert '/api/v1/files/new/content' in content[0]['text']
+    assert content[1] == {'type': 'image_url', 'image_url': {'url': '/api/v1/files/new/content'}}
+
+
+def test_build_source_identity_prefers_assistant_avatar_and_falls_back_to_icon():
+    source_chat = SimpleNamespace(id='source-chat', chat={'models': ['lead-model']})
+    folder = SimpleNamespace(
+        id='FA',
+        name='沈书意',
+        meta={'icon': '🧭', 'avatar_url': '/api/v1/files/avatar/content'},
+    )
+
+    identity = runtime.build_source_identity(folder, source_chat)
+    assert identity['profile_image_url'] == '/api/v1/files/avatar/content'
+    assert identity['icon'] == '🧭'
+
+    folder.meta = {'icon': 'https://example.com/folder-icon.png'}
+    assert (
+        runtime.build_source_identity(folder, source_chat)['profile_image_url']
+        == 'https://example.com/folder-icon.png'
+    )

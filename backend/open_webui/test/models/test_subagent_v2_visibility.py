@@ -145,7 +145,7 @@ async def ids(folder_id):
 
 
 @pytest.mark.asyncio
-async def test_target_folder_always_sees_saved_chat_and_source_only_when_mutual(db):
+async def test_target_folder_sees_saved_session_and_source_never_projects_it(db):
     assert await ids('FB') == {'shared-child'}
     assert await ids('FA') == {'normal-fa'}
 
@@ -156,9 +156,10 @@ async def test_target_folder_always_sees_saved_chat_and_source_only_when_mutual(
     a.allowed_folder_ids = ['FB']
     await db.commit()
 
-    assert await ids('FA') == {'normal-fa', 'shared-child'}
+    assert await ids('FA') == {'normal-fa'}
     assert await ids('FB') == {'shared-child'}
-    assert await Chats.count_chats_by_folder_ids_and_user_id(['FA'], USER) == 2
+    assert await Chats.count_chats_by_folder_ids_and_user_id(['FA'], USER) == 1
+    assert await Chats.count_chats_by_folder_ids_and_user_id(['FA', 'FB'], USER) == 2
 
     a.allowed_folder_ids = []
     await db.commit()
@@ -184,24 +185,18 @@ async def test_projection_respects_current_chat_folder_and_archive_count(db):
 
 @pytest.mark.asyncio
 async def test_strict_delete_count_unread_sets_and_sql_subquery_consistency(db):
-    # Display visibility can include shared chats; delete checks count only physical Folder chats.
     a = await db.get(SubagentV2, 'A')
     a.allowed_folder_ids = ['FB']
     await db.commit()
 
-    assert await ids('FA') == {'normal-fa', 'shared-child'}
+    assert await ids('FA') == {'normal-fa'}
     assert await Chats.count_chats_for_folder_deletion(['FA'], USER, include_archived=True) == 1
     assert await Chats.count_chats_for_folder_deletion(['FB'], USER, include_archived=True) == 1
     assert await Chats.count_chats_for_folder_deletion(['FB'], USER, include_archived=False) == 1
 
     # A message is considered unread only if last_read_at is older; set last_read_at=0 and ensure it qualifies.
-    fa_sets = await Chats.get_unread_chat_ids_by_folder_ids(
-        USER,
-        ['FA'],
-    )
-    assert 'normal-fa' in fa_sets['FA']
-    # Cross-Folder shared chat also appears in source Folder's list and therefore its unread set.
-    assert 'shared-child' in fa_sets['FA']
+    fa_sets = await Chats.get_unread_chat_ids_by_folder_ids(USER, ['FA'])
+    assert fa_sets['FA'] == {'normal-fa'}
     fb_sets = await Chats.get_unread_chat_ids_by_folder_ids(USER, ['FB'])
     assert 'shared-child' in fb_sets['FB']
 
@@ -251,12 +246,12 @@ async def test_sidebar_shared_folder_endpoints_return_v2_sessions_and_consistent
     assert {row['id'] for row in fb_rows_after} == {'foreign-chat', 'shared-child'}
     assert await Chats.count_all_chats_by_folder_id('FB', user_id=USER) == 2
 
-    # Source Folder A also sees the same internal child when mutually allowed.
+    # Source Folder A never lists a session physically saved in target Folder B, even if mutual.
     fa_rows = await Chats.get_all_chats_by_folder_id('FA', skip=0, limit=10, user_id=USER)
-    assert {row['id'] for row in fa_rows} == {'normal-fa', 'shared-child'}
-    assert await Chats.count_all_chats_by_folder_id('FA', user_id=USER) == 2
+    assert {row['id'] for row in fa_rows} == {'normal-fa'}
+    assert await Chats.count_all_chats_by_folder_id('FA', user_id=USER) == 1
 
     # Workspace/board mode filters before paging and returns a matching total.
     page, total = await Chats.get_folder_chat_page('FA', USER, skip=0, limit=10)
-    assert {row['id'] for row in page} == {'normal-fa', 'shared-child'}
-    assert total == 2
+    assert {row['id'] for row in page} == {'normal-fa'}
+    assert total == 1
