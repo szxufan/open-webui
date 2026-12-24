@@ -235,6 +235,7 @@ async def test_new_session_is_saved_with_source_identity_and_target_folder(env, 
     assert 'review complete' in result
     image_parts = turns_seen[0]['history'][0]['content']
     assert isinstance(image_parts, list)
+    assert '/api/v1/files/source-img/content' in image_parts[0]['text']
     assert image_parts[1]['image_url']['url'] == '/api/v1/files/source-img/content'
     assert captured['form'].folder_id == 'FB'
     user_message = captured['form'].chat['history']['messages'][

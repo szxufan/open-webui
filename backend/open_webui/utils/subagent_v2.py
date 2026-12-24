@@ -290,9 +290,17 @@ def _user_content_for_model(text: str, input_files: list[dict] | None) -> str | 
     images = [item for item in (input_files or []) if _is_image_entry(item) and _entry_url(item)]
     if not images:
         return text
+    urls = [_entry_url(item) for item in images if _entry_url(item)]
+    non_data_urls = [url for url in urls if not url.startswith('data:')]
+    tool_refs = (
+        '\n\nAttached image URLs (pass these to image-editing tools such as image_urls when editing):\n'
+        + '\n'.join(f'- {url}' for url in non_data_urls)
+        if non_data_urls
+        else ''
+    )
     return [
-        {'type': 'text', 'text': text},
-        *[{'type': 'image_url', 'image_url': {'url': _entry_url(item)}} for item in images],
+        {'type': 'text', 'text': text + tool_refs},
+        *[{'type': 'image_url', 'image_url': {'url': url}} for url in urls],
     ]
 
 
