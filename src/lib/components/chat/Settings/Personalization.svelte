@@ -24,7 +24,7 @@
 	import Search from '$lib/components/icons/Search.svelte';
 	import Trash from '$lib/components/icons/Trash.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
-	import { memoryDefaults, type MemoryDefaults } from '$lib/utils/memory';
+	import { folderMemoryTarget, memoryDefaults, type MemoryDefaults } from '$lib/utils/memory';
 
 	const dispatch = createEventDispatcher();
 
@@ -126,6 +126,15 @@
 		void saveMemoryPolicy();
 	};
 
+	// Shared read-only folders cannot take new memories; the backend rejects writes to them.
+	$: folderOptions = ($folders as { id: string; name: string; write_access?: boolean }[])
+		.filter((folder) => folder.write_access !== false)
+		.slice()
+		.sort((a, b) => a.name.localeCompare(b.name));
+	$: hasWriteTargetFolder = folderOptions.some(
+		(folder) => folderMemoryTarget(folder.id) === writeTarget
+	);
+
 	onMount(async () => {
 		memoryPolicy = memoryDefaults($settings);
 		await loadMemories();
@@ -189,6 +198,20 @@
 					<option value="account">
 						{$i18n.t('settings.personal.personalization.memory.writeTarget.account')}
 					</option>
+					{#each folderOptions as folder (folder.id)}
+						<option value={folderMemoryTarget(folder.id)}>
+							{$i18n.t('settings.personal.personalization.memory.writeTarget.folder', {
+								name: folder.name
+							})}
+						</option>
+					{/each}
+					{#if writeTarget.startsWith('folder:') && !hasWriteTargetFolder}
+						<option value={writeTarget}>
+							{$i18n.t('settings.personal.personalization.memory.writeTarget.folder', {
+								name: writeTarget.slice('folder:'.length)
+							})}
+						</option>
+					{/if}
 				</SettingsSelect>
 			</UserSettingRow>
 
