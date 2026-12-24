@@ -311,6 +311,16 @@
 									<p class="mt-1.5 text-xs text-base-500 dark:text-base-400 truncate">
 										模型：{getModelName(agent.model_id)}
 									</p>
+									<p class="mt-1 text-xs text-base-500 dark:text-base-400">
+										功能：{[
+											agent.web_search_enabled ? '联网' : '',
+											agent.image_generation_enabled ? '图片' : '',
+											agent.video_generation_enabled ? '视频' : '',
+											agent.code_interpreter_enabled ? '代码' : ''
+										]
+											.filter(Boolean)
+											.join(' / ') || '未开启专属功能'}
+									</p>
 								</div>
 
 								<div class="flex items-center gap-1.5 shrink-0">

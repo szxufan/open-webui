@@ -234,6 +234,13 @@ async def test_new_session_is_saved_with_source_identity_and_target_folder(env, 
     assert user_message['meta']['agent_v2_identity']['folder_name'] == 'Research Group'
     assert user_message['meta']['agent_v2_identity']['icon'] == '🧭'
     assert captured['meta']['agent_v2']['source_folder_id'] == 'FA'
+    assert captured['meta']['parent_message_id'] == 'source-assistant'
+    assert captured['meta']['agent_v2']['features'] == {
+        'web_search': False,
+        'image_generation': False,
+        'video_generation': False,
+        'code_interpreter': False,
+    }
 
     row = (await env.session.execute(select(SubagentV2Session))).scalar_one()
     assert row.user_id == USER
@@ -395,7 +402,7 @@ async def test_execution_uses_completion_handler_target_folder_and_identity(env,
         'parent_id': None,
         'history': [{'role': 'user', 'content': 'task'}],
         'identity': {'folder_name': 'Research Group', 'folder_id': 'FA'},
-        'runtime_metadata': {'skill_ids': ['skill-1']},
+        'runtime_metadata': {'skill_ids': ['skill-1'], 'features': {'web_search': False, 'memory': True}},
     }
     env.session.add(
         SubagentV2Session(
@@ -416,8 +423,12 @@ async def test_execution_uses_completion_handler_target_folder_and_identity(env,
 
     handler_payload = {}
 
+    child_state = {}
+
     async def build_request(app, user_id, internal):
-        return SimpleNamespace(state=SimpleNamespace(), app=app, user_id=user_id, internal=internal)
+        state = SimpleNamespace()
+        child_state['state'] = state
+        return SimpleNamespace(state=state, app=app, user_id=user_id, internal=internal)
 
     async def handler(child_request, form_data, user):
         handler_payload.update(form_data)
@@ -434,10 +445,15 @@ async def test_execution_uses_completion_handler_target_folder_and_identity(env,
     monkeypatch.setattr(runtime.Chats, 'upsert_message_to_chat_by_id_and_message_id', upsert)
     env.request.app.state.CHAT_COMPLETION_HANDLER = handler
 
+    agent = await env.session.get(SubagentV2, 'agent-b')
+    agent.web_search_enabled = True
+    agent.image_generation_enabled = True
+    agent.video_generation_enabled = True
+    agent.code_interpreter_enabled = True
     result = await runtime._execute_turn(
         env.request,
         SimpleNamespace(id=USER, name='Test User'),
-        await env.session.get(SubagentV2, 'agent-b'),
+        agent,
         turn,
         {},
     )
@@ -449,6 +465,12 @@ async def test_execution_uses_completion_handler_target_folder_and_identity(env,
     assert 'Research Group' in handler_payload['params']['system']
     assert handler_payload['_request_internal'] is True
     assert handler_payload['skill_ids'] == ['skill-1']
+    assert handler_payload['features']['web_search'] is True
+    assert handler_payload['features']['image_generation'] is True
+    assert handler_payload['features']['video_generation'] is True
+    assert handler_payload['features']['code_interpreter'] is True
+    assert handler_payload['features']['memory'] is True
+    assert child_state['state'].subagent_v2_features['web_search'] is True
     stored = await env.session.get(SubagentV2Session, turn['session_id'])
     assert stored.status == 'completed'
     assert (USER, 'FB', turn['chat_id']) in env.notifications
@@ -782,3 +804,61 @@ async def test_transaction_blocks_second_continuation_while_placeholder_unfinish
         )
     messages = await ChatMessages.get_messages_map_by_chat_id('target-chat', db=env.session)
     assert [m for m in messages.values() if m.get('content') == 'second'] == []
+
+
+def test_model_capability_and_builtin_tool_overrides_are_shallow_and_do_not_mutate_global_model():
+    model = {
+        'id': 'm',
+        'info': {'meta': {'capabilities': {'builtin_tools': True}, 'builtinTools': {}}},
+    }
+    enabled = {
+        'web_search': True,
+        'image_generation': True,
+        'video_generation': True,
+        'code_interpreter': True,
+    }
+    overridden = runtime.model_with_agent_feature_overrides(model, enabled)
+    for key in enabled:
+        assert overridden['info']['meta']['capabilities'][key] is True
+        assert overridden['info']['meta']['builtinTools'][key] is True
+        assert overridden['info']['meta']['capabilities']['builtin_tools'] is True
+    assert 'web_search' not in model['info']['meta']['capabilities']
+    assert 'web_search' not in model['info']['meta']['builtinTools']
+
+    disabled = runtime.model_with_agent_feature_overrides(overridden, {key: False for key in enabled})
+    for key in enabled:
+        assert disabled['info']['meta']['capabilities'][key] is False
+        assert disabled['info']['meta']['builtinTools'][key] is False
+
+
+def test_pyodide_internal_payload_omits_synthetic_session_id():
+    internal = runtime.build_pyodide_event_data(
+        'print(1)', {'internal': True, 'session_id': 'agent-v2:chat', 'files': [{'id': 'f1'}]}, call_id='c1'
+    )
+    assert internal['type'] == 'execute:python'
+    assert internal['data'] == {'id': 'c1', 'code': 'print(1)', 'files': [{'id': 'f1'}]}
+    payload = runtime.event_data_for_session(internal, 'real-socket-session')
+    assert payload['data']['session_id'] == 'real-socket-session'
+    assert 'session_id' not in internal['data']  # can_resume stays True in get_event_call
+
+    normal = runtime.build_pyodide_event_data(
+        'print(1)', {'internal': False, 'session_id': 'browser-session'}, call_id='c2'
+    )
+    assert normal['data']['session_id'] == 'browser-session'
+
+
+@pytest.mark.asyncio
+async def test_chat_feature_lookup_uses_latest_subagent_definition(env):
+    agent = await env.session.get(SubagentV2, 'agent-b')
+    agent.web_search_enabled = True
+    agent.code_interpreter_enabled = True
+    await env.session.commit()
+    features = await runtime.get_agent_features_for_chat(
+        {'agent_v2': {'subagent_id': 'agent-b', 'features': {'web_search': False}}}, USER
+    )
+    assert features == {
+        'web_search': True,
+        'image_generation': False,
+        'video_generation': False,
+        'code_interpreter': True,
+    }

@@ -193,3 +193,47 @@ def test_all_subagent_v2_annotations_resolve():
         for fn in vars(cls).values():
             if isinstance(fn, types.FunctionType):
                 typing.get_type_hints(fn)
+
+
+@pytest.mark.asyncio
+async def test_feature_switches_crud_and_defaults(api):
+    module = api.module
+    base = models.SubagentV2Form(name='Capabilities', model_id='m', folder_id='FB')
+    defaults = await module.create_subagent(base, api.request, api.user)
+    for field in (
+        'web_search_enabled',
+        'image_generation_enabled',
+        'video_generation_enabled',
+        'code_interpreter_enabled',
+    ):
+        assert getattr(defaults, field) is False
+
+    enabled = await module.update_subagent(
+        defaults.id,
+        models.SubagentV2UpdateForm(
+            web_search_enabled=True,
+            image_generation_enabled=True,
+            video_generation_enabled=True,
+            code_interpreter_enabled=True,
+        ),
+        api.request,
+        api.user,
+    )
+    for field in (
+        'web_search_enabled',
+        'image_generation_enabled',
+        'video_generation_enabled',
+        'code_interpreter_enabled',
+    ):
+        assert getattr(enabled, field) is True
+
+    partial = await module.update_subagent(
+        defaults.id,
+        models.SubagentV2UpdateForm(video_generation_enabled=False),
+        api.request,
+        api.user,
+    )
+    assert partial.video_generation_enabled is False
+    assert partial.web_search_enabled is True
+    assert partial.image_generation_enabled is True
+    assert partial.code_interpreter_enabled is True

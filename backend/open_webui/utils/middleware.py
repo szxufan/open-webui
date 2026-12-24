@@ -2486,6 +2486,18 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     user_message_id = metadata.get('user_message_id')
     pending_assistant_message = None
     chat = await Chats.get_chat_metadata_by_id(chat_id) if is_saved_chat_id(chat_id) else None
+    agent_v2_features = getattr(request.state, 'subagent_v2_features', None)
+    if agent_v2_features is None and chat and user and ((chat.meta or {}).get('agent_v2')):
+        from open_webui.utils.subagent_v2 import get_agent_features_for_chat
+
+        agent_v2_features = await get_agent_features_for_chat(chat.meta, chat.user_id or user.id)
+    if agent_v2_features:
+        from open_webui.utils.subagent_v2 import model_with_agent_feature_overrides
+
+        model = model_with_agent_feature_overrides(model, agent_v2_features)
+        form_data['features'] = {**(form_data.get('features') or {}), **agent_v2_features}
+        metadata['features'] = {**(metadata.get('features') or {}), **agent_v2_features}
+        metadata['subagent_v2_features'] = agent_v2_features
     is_note_chat = bool(chat and (chat.meta or {}).get('internal') is True and (chat.meta or {}).get('type') == 'note')
     model_capabilities = model.get('info', {}).get('meta', {}).get('capabilities') or {}
     use_builtin_tools = model_capabilities.get('builtin_tools', True) and (
@@ -5325,8 +5337,15 @@ async def streaming_chat_response_handler(response, ctx):
             # Legacy tool-calling only: native FC gets execute_code as a builtin tool.
             # Same five authz gates as utils/tools.py get_builtin_tools.
             features = metadata.get('features', {}) or {}
-            model_capabilities = model.get('info', {}).get('meta', {}).get('capabilities') or {}
-            builtin_tools_meta = model.get('info', {}).get('meta', {}).get('builtinTools', {})
+            model_capabilities = dict(model.get('info', {}).get('meta', {}).get('capabilities') or {})
+            builtin_tools_meta = dict(model.get('info', {}).get('meta', {}).get('builtinTools', {}))
+            if metadata.get('subagent_v2_features'):
+                from open_webui.utils.subagent_v2 import AGENT_FEATURE_KEYS
+
+                for feature_key in AGENT_FEATURE_KEYS:
+                    if feature_key in metadata['subagent_v2_features']:
+                        model_capabilities[feature_key] = bool(metadata['subagent_v2_features'][feature_key])
+                        builtin_tools_meta[feature_key] = bool(metadata['subagent_v2_features'][feature_key])
             DETECT_CODE_INTERPRETER = (
                 metadata.get('params', {}).get('function_calling') == 'legacy'
                 and bool(features.get('code_interpreter'))
@@ -6972,16 +6991,10 @@ async def streaming_chat_response_handler(response, ctx):
 
                                 ci_engine = await Config.get('code_interpreter.engine')
                                 if ci_engine == 'pyodide':
+                                    from open_webui.utils.subagent_v2 import build_pyodide_event_data
+
                                     ci_output = await event_caller(
-                                        {
-                                            'type': 'execute:python',
-                                            'data': {
-                                                'id': str(uuid4()),
-                                                'code': code,
-                                                'session_id': metadata.get('session_id', None),
-                                                'files': metadata.get('files', []),
-                                            },
-                                        }
+                                        build_pyodide_event_data(code, metadata)
                                     )
                                 elif ci_engine == 'jupyter':
                                     ci_output = await execute_code_jupyter(

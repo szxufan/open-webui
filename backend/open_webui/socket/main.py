@@ -2141,13 +2141,15 @@ async def get_event_call(request_info):
         try:
             async with asyncio.timeout(timeout):
                 while True:
+                    from open_webui.utils.subagent_v2 import event_data_for_session
+
                     call_task = asyncio.create_task(
                         sio.call(
                             'events',
                             {
                                 'chat_id': chat_id,
                                 'message_id': message_id,
-                                'data': event_data,
+                                'data': event_data_for_session(event_data, session_id),
                             },
                             to=session_id,
                             timeout=None,

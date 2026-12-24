@@ -648,8 +648,6 @@ async def execute_code(
     :param code: The Python code to execute
     :return: JSON with stdout, stderr, and result from execution
     """
-    from uuid import uuid4
-
     if __request__ is None:
         return JSONCodec.dumps({'error': 'Request context not available'})
 
@@ -693,17 +691,9 @@ async def execute_code(
                     {'error': 'Event call not available. WebSocket connection required for pyodide execution.'}
                 )
 
-            output = await __event_call__(
-                {
-                    'type': 'execute:python',
-                    'data': {
-                        'id': str(uuid4()),
-                        'code': code,
-                        'session_id': (__metadata__.get('session_id') if __metadata__ else None),
-                        'files': (__metadata__.get('files', []) if __metadata__ else []),
-                    },
-                }
-            )
+            from open_webui.utils.subagent_v2 import build_pyodide_event_data
+
+            output = await __event_call__(build_pyodide_event_data(code, __metadata__))
 
             # Parse the output - pyodide returns dict with stdout, stderr, result
             if isinstance(output, dict):

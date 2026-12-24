@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from open_webui.internal.db import Base, get_async_db_context
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import JSON, BigInteger, Column, Index, Text, delete, or_, select
+from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, Text, delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +29,10 @@ class SubagentV2(Base):
     model_id = Column(Text, nullable=False)
     folder_id = Column(Text, nullable=False)
     allowed_folder_ids = Column(JSON, nullable=False, default=list)
+    web_search_enabled = Column(Boolean, nullable=False, default=False, server_default='0')
+    image_generation_enabled = Column(Boolean, nullable=False, default=False, server_default='0')
+    video_generation_enabled = Column(Boolean, nullable=False, default=False, server_default='0')
+    code_interpreter_enabled = Column(Boolean, nullable=False, default=False, server_default='0')
     created_at = Column(BigInteger, nullable=False)
     updated_at = Column(BigInteger, nullable=False)
 
@@ -92,6 +96,10 @@ class SubagentV2Form(BaseModel):
     model_id: str = Field(min_length=1)
     folder_id: str = Field(min_length=1)
     allowed_folder_ids: list[str] = Field(default_factory=list)
+    web_search_enabled: bool = False
+    image_generation_enabled: bool = False
+    video_generation_enabled: bool = False
+    code_interpreter_enabled: bool = False
 
     @field_validator('name', 'model_id', 'folder_id')
     @classmethod
@@ -110,6 +118,10 @@ class SubagentV2UpdateForm(BaseModel):
     model_id: str | None = Field(default=None, min_length=1)
     folder_id: str | None = Field(default=None, min_length=1)
     allowed_folder_ids: list[str] | None = None
+    web_search_enabled: bool | None = None
+    image_generation_enabled: bool | None = None
+    video_generation_enabled: bool | None = None
+    code_interpreter_enabled: bool | None = None
 
     @field_validator('name', 'model_id', 'folder_id')
     @classmethod
@@ -141,6 +153,10 @@ class SubagentV2Model(BaseModel):
     model_id: str
     folder_id: str
     allowed_folder_ids: list[str] = Field(default_factory=list)
+    web_search_enabled: bool = False
+    image_generation_enabled: bool = False
+    video_generation_enabled: bool = False
+    code_interpreter_enabled: bool = False
     created_at: int
     updated_at: int
 
@@ -220,6 +236,10 @@ class SubagentV2s:
             model_id=form.model_id,
             folder_id=form.folder_id,
             allowed_folder_ids=list(form.allowed_folder_ids or []),
+            web_search_enabled=form.web_search_enabled,
+            image_generation_enabled=form.image_generation_enabled,
+            video_generation_enabled=form.video_generation_enabled,
+            code_interpreter_enabled=form.code_interpreter_enabled,
             created_at=now,
             updated_at=now,
         )

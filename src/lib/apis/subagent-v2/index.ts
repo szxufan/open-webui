@@ -7,6 +7,10 @@ export type SubagentDefinition = {
 	model_id: string;
 	folder_id: string;
 	allowed_folder_ids?: string[] | null;
+	web_search_enabled?: boolean;
+	image_generation_enabled?: boolean;
+	video_generation_enabled?: boolean;
+	code_interpreter_enabled?: boolean;
 	folder_name?: string | null;
 	system_prompt?: string | null;
 	folder_icon?: string | null;
@@ -20,6 +24,10 @@ export type SubagentForm = {
 	model_id: string;
 	folder_id: string;
 	allowed_folder_ids: string[];
+	web_search_enabled: boolean;
+	image_generation_enabled: boolean;
+	video_generation_enabled: boolean;
+	code_interpreter_enabled: boolean;
 };
 
 export type SubagentSession = {

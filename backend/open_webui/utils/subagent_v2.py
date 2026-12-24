@@ -25,6 +25,75 @@ from sqlalchemy import update as sql_update
 MAX_CALL_DEPTH = 8
 EXECUTION_TIMEOUT_SECONDS = 3600
 SOURCE_IDENTITY_MARKER = '[SUBAGENT_V2_SOURCE_IDENTITY]'
+AGENT_FEATURE_KEYS = (
+    'web_search',
+    'image_generation',
+    'video_generation',
+    'code_interpreter',
+)
+AGENT_FEATURE_FIELD_MAP = {
+    'web_search': 'web_search_enabled',
+    'image_generation': 'image_generation_enabled',
+    'video_generation': 'video_generation_enabled',
+    'code_interpreter': 'code_interpreter_enabled',
+}
+
+
+def agent_feature_flags(agent: Any) -> dict[str, bool]:
+    return {key: bool(getattr(agent, field, False)) for key, field in AGENT_FEATURE_FIELD_MAP.items()}
+
+
+def model_with_agent_feature_overrides(model: dict, features: dict | None) -> dict:
+    if not features:
+        return model
+    info = dict(model.get('info') or {})
+    meta = dict(info.get('meta') or {})
+    capabilities = dict(meta.get('capabilities') or {})
+    builtin_tools = dict(meta.get('builtinTools') or {})
+    for key in AGENT_FEATURE_KEYS:
+        if key in features:
+            capabilities[key] = bool(features[key])
+            builtin_tools[key] = bool(features[key])
+    meta['capabilities'] = capabilities
+    meta['builtinTools'] = builtin_tools
+    info['meta'] = meta
+    return {**model, 'info': info}
+
+
+async def get_agent_features_for_chat(chat_meta: dict, user_id: str | None) -> dict | None:
+    agent_meta = (chat_meta or {}).get('agent_v2') or {}
+    agent_id = agent_meta.get('subagent_id')
+    if agent_id and user_id:
+        async with get_async_db_context() as db:
+            result = await db.execute(
+                select(SubagentV2).where(SubagentV2.id == agent_id, SubagentV2.user_id == user_id)
+            )
+            agent = result.scalars().first()
+            if agent:
+                return agent_feature_flags(agent)
+    fallback = agent_meta.get('features')
+    return dict(fallback) if isinstance(fallback, dict) else None
+
+
+def event_data_for_session(event_data: dict, session_id: str) -> dict:
+    """Copy an RPC payload with target session_id without mutating can_resume state in get_event_call."""
+    if not isinstance(event_data.get('data'), dict):
+        return event_data
+    return {**event_data, 'data': {**event_data['data'], 'session_id': session_id}}
+
+
+def build_pyodide_event_data(code: str, metadata: dict | None = None, call_id: str | None = None) -> dict:
+    meta = metadata or {}
+    data = {
+        'id': call_id or str(uuid4()),
+        'code': code,
+        'files': meta.get('files', []),
+    }
+    # Omit synthetic internal session IDs so get_event_call resolves the parent browser session.
+    if meta.get('internal') is not True:
+        data['session_id'] = meta.get('session_id')
+    return {'type': 'execute:python', 'data': data}
+
 
 _turn_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -371,6 +440,7 @@ async def _create_new_child_ids(
         'source_identity': identity,
         'agent_token': f'agent:{agent.id}',
         'call_chain': call_chain,
+        'features': agent_feature_flags(agent),
     }
     user_message = {
         'id': user_message_id,
@@ -423,6 +493,7 @@ async def _create_new_child_ids(
             'internal': True,
             'type': 'subagent',
             'parent_chat_id': source_chat.id,
+            'parent_message_id': source_chat.current_message_id,
             'delegation_id': f'agent-v2-{uuid4().hex[:12]}',
             'agent_v2': agent_meta,
         },
@@ -479,6 +550,7 @@ async def _prepare_continuation(
     call_chain: list[str],
     runtime_metadata: dict,
     redis=None,
+    agent_features: dict | None = None,
 ) -> dict:
     from open_webui.runs import has_active_runs
 
@@ -543,7 +615,11 @@ async def _prepare_continuation(
         chat.updated_at = now
 
         chat_meta = dict(chat.meta or {})
-        agent_meta = {**(chat_meta.get('agent_v2') or {}), 'call_chain': list(call_chain)}
+        agent_meta = {
+            **(chat_meta.get('agent_v2') or {}),
+            'call_chain': list(call_chain),
+            'features': agent_features or {},
+        }
         chat_meta['agent_v2'] = agent_meta
         await db_session.execute(
             sql_update(Chat).where(Chat.id == session.chat_id, Chat.user_id == user.id).values(meta=chat_meta)
@@ -586,7 +662,10 @@ async def _execute_turn(
         'chat_context': copy.deepcopy(runtime_metadata.get('chat_context') or {}),
         'filter_ids': copy.deepcopy(runtime_metadata.get('filter_ids') or []),
         'machine_id': runtime_metadata.get('machine_id'),
-        'features': copy.deepcopy(runtime_metadata.get('features') or {}),
+        'features': {
+            **copy.deepcopy(runtime_metadata.get('features') or {}),
+            **agent_feature_flags(agent),
+        },
         'files': copy.deepcopy(runtime_metadata.get('files') or []),
         'variables': copy.deepcopy(runtime_metadata.get('variables') or {}),
         'folder_id': agent.folder_id,
@@ -594,6 +673,7 @@ async def _execute_turn(
     try:
         child_request = await _build_request(request, user.id, internal=True)
         child_request.state.subagent = True
+        child_request.state.subagent_v2_features = agent_feature_flags(agent)
         child_request.state.chat_context = run['chat_context']
         form_data = {
             'model': model_id,
@@ -798,6 +878,7 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
                 call_chain,
                 source_runtime,
                 redis=getattr(request.app.state, 'redis', None),
+                agent_features=agent_feature_flags(agent),
             )
     except Exception as exc:
         return f'Error: session is busy or could not be prepared: {exc}'

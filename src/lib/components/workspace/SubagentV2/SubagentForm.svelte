@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { createEventDispatcher } from 'svelte';
 	import { toast } from 'svelte-sonner';
+	import Switch from '$lib/components/common/Switch.svelte';
 	import { getAccessToken } from '$lib/stores/session';
 	import { getFolderById } from '$lib/apis/folders';
 	import type {
@@ -24,6 +25,10 @@
 	let model_id = initialData?.model_id ?? '';
 	let folder_id = initialData?.folder_id ?? '';
 	let allowed_folder_ids: string[] = [...(initialData?.allowed_folder_ids ?? [])];
+	let web_search_enabled = initialData?.web_search_enabled ?? false;
+	let image_generation_enabled = initialData?.image_generation_enabled ?? false;
+	let video_generation_enabled = initialData?.video_generation_enabled ?? false;
+	let code_interpreter_enabled = initialData?.code_interpreter_enabled ?? false;
 	let validationError = '';
 
 	let systemPrompt = initialData?.system_prompt ?? '';
@@ -145,7 +150,11 @@
 			description: description.trim(),
 			model_id,
 			folder_id,
-			allowed_folder_ids: validAllowedFolderIds
+			allowed_folder_ids: validAllowedFolderIds,
+			web_search_enabled,
+			image_generation_enabled,
+			video_generation_enabled,
+			code_interpreter_enabled
 		});
 	};
 </script>
@@ -295,6 +304,55 @@
 					</div>
 				</div>
 			{/if}
+		</div>
+
+		<div>
+			<div class="mb-2">
+				<div class="text-xs font-medium text-base-700 dark:text-base-300">子代理专属功能</div>
+				<p class="mt-1 text-xs text-base-500 dark:text-base-400">
+					开启后由子代理调用对应工具；系统全局功能开关、模型访问权限和外部服务配置仍然生效。
+				</p>
+			</div>
+			<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+				<div
+					class="flex items-center justify-between rounded-xl border border-base-200 dark:border-base-800 p-3"
+				>
+					<div>
+						<div class="text-sm font-medium text-base-800 dark:text-base-200">联网搜索</div>
+						<div class="text-xs text-base-500 dark:text-base-400">允许子代理搜索网页</div>
+					</div>
+					<Switch bind:state={web_search_enabled} />
+				</div>
+				<div
+					class="flex items-center justify-between rounded-xl border border-base-200 dark:border-base-800 p-3"
+				>
+					<div>
+						<div class="text-sm font-medium text-base-800 dark:text-base-200">图片生成</div>
+						<div class="text-xs text-base-500 dark:text-base-400">允许子代理生成或编辑图片</div>
+					</div>
+					<Switch bind:state={image_generation_enabled} />
+				</div>
+				<div
+					class="flex items-center justify-between rounded-xl border border-base-200 dark:border-base-800 p-3"
+				>
+					<div>
+						<div class="text-sm font-medium text-base-800 dark:text-base-200">视频生成</div>
+						<div class="text-xs text-base-500 dark:text-base-400">允许子代理生成视频</div>
+					</div>
+					<Switch bind:state={video_generation_enabled} />
+				</div>
+				<div
+					class="flex items-center justify-between rounded-xl border border-base-200 dark:border-base-800 p-3"
+				>
+					<div>
+						<div class="text-sm font-medium text-base-800 dark:text-base-200">代码解释器</div>
+						<div class="text-xs text-base-500 dark:text-base-400">
+							允许运行代码；Jupyter 可后台执行，Pyodide 需源会话浏览器在线
+						</div>
+					</div>
+					<Switch bind:state={code_interpreter_enabled} />
+				</div>
+			</div>
 		</div>
 
 		<div>
