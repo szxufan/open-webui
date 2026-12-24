@@ -113,6 +113,11 @@ from open_webui.tools.builtin import (
     manage_artifact,
     write_todos,
 )
+from open_webui.tools.builtin_i18n import (
+    normalize_tool_language,
+    resolve_tool_language,
+    translate_tool_spec,
+)
 from open_webui.tools.visualizations import DEFAULT_VISUALIZATION_PROMPT_TEMPLATE
 from open_webui.utils.access_control import get_permissions, has_access, has_connection_access
 from open_webui.utils.access_control.files import has_access_to_file
@@ -873,6 +878,7 @@ async def get_builtin_tools(
     ):
         spec = avatar_animation_tools(gestures)[0]
         spec.pop('type')
+        translate_tool_spec(spec, resolve_tool_language(extra_params))
         names = set(spec['parameters']['properties']['name']['enum'])
 
         async def play_animation(name: str):
@@ -1186,6 +1192,8 @@ async def _build_builtin_tools(
 ) -> dict[str, dict]:
     tools_dict = {}
     user = extra_params.get('__user__', {})
+    tool_language = resolve_tool_language(extra_params)
+    zh_tool_locale = normalize_tool_language(tool_language)
     for func in dict.fromkeys(builtin_functions):
         callable = await get_async_tool_function_and_apply_extra_params(
             func,
@@ -1223,6 +1231,10 @@ async def _build_builtin_tools(
                     return JSONCodec.dumps({'error': 'Notes are read-only in this chat', 'code': 'read_only'})
                 return await _view_only(method=method, **kwargs)
 
+        # Translate before the dynamic suffixes below are appended: translation matches whole
+        # description strings, so a suffixed English base would silently stay untranslated.
+        translate_tool_spec(spec, tool_language)
+
         if func.__name__ == 'delegate_task':
             from open_webui.utils.subagents import get_subagent_models
 
@@ -1231,7 +1243,9 @@ async def _build_builtin_tools(
             subagent_models = await get_subagent_models(request, UserModel(**user), model) if user else []
             if subagent_models:
                 properties['model_id']['enum'] = [model['id'] for model in subagent_models]
-                spec['description'] += f' Available models: {JSONCodec.dumps(subagent_models)}'
+                models_label = '可用模型' if zh_tool_locale else 'Available models'
+                models_colon = '：' if zh_tool_locale else ': '
+                spec['description'] += f' {models_label}{models_colon}{JSONCodec.dumps(subagent_models)}'
             else:
                 properties.pop('model_id', None)
 
@@ -1248,11 +1262,25 @@ async def _build_builtin_tools(
                 subagent_id_schema['enum'] = [target['id'] for target in targets]
             if func.__name__ == 'communicate_with_subagent':
                 available = [target for target in targets if target['allowed']]
-                spec['description'] += (
-                    f' Callable targets: {JSONCodec.dumps(available, ensure_ascii=False)}'
-                    if available
-                    else ' There are currently no callable targets for this Folder.'
-                )
+                if zh_tool_locale == 'zh-CN':
+                    targets_suffix = (
+                        f' 可通信目标：{JSONCodec.dumps(available, ensure_ascii=False)}'
+                        if available
+                        else ' 当前分组暂无可通信的目标。'
+                    )
+                elif zh_tool_locale == 'zh-TW':
+                    targets_suffix = (
+                        f' 可通信目標：{JSONCodec.dumps(available, ensure_ascii=False)}'
+                        if available
+                        else ' 目前資料夾沒有可通信的目標。'
+                    )
+                else:
+                    targets_suffix = (
+                        f' Callable targets: {JSONCodec.dumps(available, ensure_ascii=False)}'
+                        if available
+                        else ' There are currently no callable targets for this Folder.'
+                    )
+                spec['description'] += targets_suffix
 
         tools_dict[func.__name__] = {
             'tool_id': f'builtin:{func.__name__}',
@@ -2026,7 +2054,9 @@ async def get_machine_tools(
         if function_name == 'manage_terminal' and (metadata.get('automation_id') or metadata.get('internal')):
             continue
         tool_spec = clean_openai_tool_schema(
-            get_builtin_tool_spec(display_file) if function_name == 'display_file' else spec
+            translate_tool_spec(get_builtin_tool_spec(display_file), resolve_tool_language(extra_params, metadata))
+            if function_name == 'display_file'
+            else spec
         )
 
         if function_name == 'run_command' and machine_cwd:

@@ -5901,6 +5901,7 @@
 				skill_ids: skillIds.length > 0 ? skillIds : undefined,
 				machine_id: machineEnabled && requestMachineId ? requestMachineId : null,
 				machine_cwd: !_chatId ? requestMachineCwd : undefined,
+				language: $i18n.language,
 				features: getFeatures(),
 				variables: {
 					...getPromptVariables(

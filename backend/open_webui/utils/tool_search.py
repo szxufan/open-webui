@@ -70,8 +70,12 @@ def select_deferred_tools(tools_dict: dict[str, dict], config: dict) -> list[str
     )
 
 
-def build_deferred_tools_listing(tools_dict: dict[str, dict], deferred: list[str]) -> str:
+def build_deferred_tools_listing(
+    tools_dict: dict[str, dict], deferred: list[str], language: str | None = None
+) -> str:
     """One line per deferred tool, in sorted order so the prompt stays identical while the set is unchanged."""
+    from open_webui.tools.builtin_i18n import normalize_tool_language
+
     lines = []
     for name in sorted(deferred):
         # Angle brackets are dropped so a description cannot close the manifest early.
@@ -80,7 +84,14 @@ def build_deferred_tools_listing(tools_dict: dict[str, dict], deferred: list[str
         if len(description) > LISTING_DESCRIPTION_MAX_CHARS:
             description = description[: LISTING_DESCRIPTION_MAX_CHARS - 1].rstrip() + '…'
         lines.append(f'- {name}: {description}' if description else f'- {name}')
-    return 'Deferred tools:\n' + '\n'.join(lines) + '\n'
+    locale = normalize_tool_language(language)
+    if locale == 'zh-CN':
+        header = '延迟加载的工具：\n'
+    elif locale == 'zh-TW':
+        header = '延遲載入的工具：\n'
+    else:
+        header = 'Deferred tools:\n'
+    return header + '\n'.join(lines) + '\n'
 
 
 async def apply_tool_search(
@@ -99,44 +110,62 @@ async def apply_tool_search(
         return set()
 
     from open_webui.tools.builtin import search_tools
+    from open_webui.tools.builtin_i18n import (
+        normalize_tool_language,
+        resolve_tool_language,
+        translate_tool_spec,
+    )
     from open_webui.utils.tools import (
         get_async_tool_function_and_apply_extra_params,
         get_builtin_function_introspection,
         get_builtin_tool_spec,
     )
 
+    language = resolve_tool_language(extra_params, metadata)
+    locale = normalize_tool_language(language)
+    if locale == 'zh-CN':
+        tool_search_instructions = (
+            '<available_tools>\n'
+            f'使用 `{SEARCH_TOOL_NAME}` 通过简短关键词或精确工具名发现可用的能力，并获取匹配工具的完整定义。'
+            f'然后用 `{CALL_TOOL_NAME}` 传入一个 `calls` 数组（其中每个对象包含精确工具名 `tool_name` '
+            '以及包含其参数的 JSON 编码对象字符串 `params`）进行调用。'
+            '独立的调用请合并成批；相互依赖的调用请等待结果返回后再执行。'
+            '不要直接调用延迟加载的工具。'
+            '在未先搜索之前，绝不要告诉用户某个能力不可用。\n'
+        )
+    elif locale == 'zh-TW':
+        tool_search_instructions = (
+            '<available_tools>\n'
+            f'使用 `{SEARCH_TOOL_NAME}` 透過簡短關鍵字或精確工具名稱探索可用的能力，並取得相符工具的完整定義。'
+            f'接著用 `{CALL_TOOL_NAME}` 傳入一個 `calls` 陣列（其中每個物件包含精確工具名稱 `tool_name` '
+            '以及包含其參數的 JSON 編碼物件字串 `params`）進行呼叫。'
+            '獨立的呼叫請合併成批；相互依賴的呼叫請等待結果回傳後再執行。'
+            '不要直接呼叫延遲載入的工具。'
+            '在未先搜尋之前，絕不要告訴使用者某個能力不可用。\n'
+        )
+    else:
+        tool_search_instructions = (
+            '<available_tools>\n'
+            f'Use `{SEARCH_TOOL_NAME}` to discover available capabilities with a short keyword query or an exact '
+            'tool name and get the full definitions of matching tools. '
+            f'Then use `{CALL_TOOL_NAME}` with a `calls` array of one or more objects, each with `tool_name` '
+            'set to the exact tool name and `params` set to a JSON-encoded object containing its arguments. '
+            'Batch independent calls together; wait for results before calling tools that depend on them. '
+            'Do not call deferred tools directly. '
+            'Never tell the user a capability is unavailable without searching first.\n'
+        )
+
     metadata['deferred_tools'] = deferred
     form_data['messages'] = add_or_update_system_message(
-        '<available_tools>\n'
-        f'Use `{SEARCH_TOOL_NAME}` to discover available capabilities with a short keyword query or an exact '
-        'tool name and get the full definitions of matching tools. '
-        f'Then use `{CALL_TOOL_NAME}` with a `calls` array of one or more objects, each with `tool_name` '
-        'set to the exact tool name and `params` set to a JSON-encoded object containing its arguments. '
-        'Batch independent calls together; wait for results before calling tools that depend on them. '
-        'Do not call deferred tools directly. '
-        'Never tell the user a capability is unavailable without searching first.\n'
-        f'{build_deferred_tools_listing(tools_dict, deferred) if config["list_tools"] else ""}'
+        tool_search_instructions
+        + f'{build_deferred_tools_listing(tools_dict, deferred, language) if config["list_tools"] else ""}'
         '</available_tools>',
         form_data['messages'],
         append=True,
     )
-    tools_dict[SEARCH_TOOL_NAME] = {
-        'tool_id': f'builtin:{SEARCH_TOOL_NAME}',
-        'hidden': True,
-        'callable': await get_async_tool_function_and_apply_extra_params(
-            search_tools,
-            {**(extra_params or {}), '__metadata__': metadata},
-            get_builtin_function_introspection(search_tools),
-        ),
-        'spec': get_builtin_tool_spec(search_tools),
-        'type': 'builtin',
-    }
-    # Middleware resolves this before approvals and execution, preserving the target tool's behavior.
-    tools_dict[CALL_TOOL_NAME] = {
-        'tool_id': f'builtin:{CALL_TOOL_NAME}',
-        'hidden': True,
-        'type': 'builtin',
-        'spec': {
+    search_tools_spec = translate_tool_spec(get_builtin_tool_spec(search_tools), language)
+    call_tool_spec = translate_tool_spec(
+        {
             'name': CALL_TOOL_NAME,
             'description': (
                 'Invoke one or more tools found by search_tools in a single batch. Each call uses the exact '
@@ -165,6 +194,25 @@ async def apply_tool_search(
                 'additionalProperties': False,
             },
         },
+        language,
+    )
+    tools_dict[SEARCH_TOOL_NAME] = {
+        'tool_id': f'builtin:{SEARCH_TOOL_NAME}',
+        'hidden': True,
+        'callable': await get_async_tool_function_and_apply_extra_params(
+            search_tools,
+            {**(extra_params or {}), '__metadata__': metadata},
+            get_builtin_function_introspection(search_tools),
+        ),
+        'spec': search_tools_spec,
+        'type': 'builtin',
+    }
+    # Middleware resolves this before approvals and execution, preserving the target tool's behavior.
+    tools_dict[CALL_TOOL_NAME] = {
+        'tool_id': f'builtin:{CALL_TOOL_NAME}',
+        'hidden': True,
+        'type': 'builtin',
+        'spec': call_tool_spec,
     }
     return set(deferred)
 

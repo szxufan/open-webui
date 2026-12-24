@@ -2,9 +2,11 @@
 	import { canEditInterface as allowInterface } from '$lib/utils/settings-access';
 	import { createEventDispatcher, onMount, getContext } from 'svelte';
 	import { getLanguages, changeLanguage, applyDirection } from '$lib/i18n';
+	import { updateUserSettings } from '$lib/apis/users';
+	import { getAccessToken } from '$lib/stores/session';
 	const dispatch = createEventDispatcher();
 
-	import { config, theme, user } from '$lib/stores';
+	import { config, theme, user, settings } from '$lib/stores';
 	import { DEFAULT_THEME_COLORS, getThemeColors, setTheme, setThemeColors } from '$lib/utils/theme';
 
 	const i18n: any = getContext('i18n');
@@ -36,7 +38,13 @@
 	let lang = $i18n.language;
 	let langByKey = false;
 	const applyLanguage = () => {
-		if (lang !== $i18n.language) changeLanguage(lang);
+		if (lang !== $i18n.language) {
+			changeLanguage(lang);
+			settings.update((current) => ({ ...current, language: lang }));
+			updateUserSettings(getAccessToken(), { ui: { language: lang } }).catch((err) => {
+				console.error('Failed to save UI language to user settings:', err);
+			});
+		}
 	};
 	let layoutDirection = localStorage.getItem('layoutDirection') ?? '';
 

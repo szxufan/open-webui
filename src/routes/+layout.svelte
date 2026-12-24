@@ -87,7 +87,7 @@
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import MfaManagement from '$lib/components/auth/MfaManagement.svelte';
 	import { getOutputText } from '$lib/components/chat/Messages/structuredOutput';
-	import { getUserSettings } from '$lib/apis/users';
+	import { getUserSettings, updateUserSettings } from '$lib/apis/users';
 	import { getChannelById, getChannels } from '$lib/apis/channels';
 	import { shouldNotifyChannelMessage } from '$lib/utils/channelNotifications';
 
@@ -1280,6 +1280,13 @@
 						const timezone = getUserTimezone();
 						if (timezone) {
 							updateUserTimezone(getAccessToken(), timezone);
+						}
+
+						// Keep persisted UI language in sync for backend features (e.g. tool descriptions).
+						if ($i18n.language) {
+							updateUserSettings(getAccessToken(), { ui: { language: $i18n.language } }).catch(
+								() => {}
+							);
 						}
 					} else {
 						clearAccessToken(false);
