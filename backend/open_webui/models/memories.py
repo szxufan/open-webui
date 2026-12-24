@@ -9,6 +9,7 @@ import weakref
 from typing import Literal
 
 from open_webui.internal.db import Base, get_async_db_context
+from open_webui.models.users import User, UserIdNameResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import JSON, BigInteger, Column, Index, String, Text, and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,7 +29,8 @@ class Memory(Base):  # user memory store
     user_id = Column(String, index=True)
     type = Column(String, default='context', server_default='context', index=True)
     path = Column(Text, nullable=True)
-    # Scope: account memories leave both null, folder memories set folder_id, chat memories set chat_id.
+    # Scope: account memories leave both null, folder memories set folder_id (and user_id is who added them),
+    # chat memories set chat_id.
     folder_id = Column(Text, nullable=True)
     chat_id = Column(Text, nullable=True)
     content = Column(Text)  # free-form text learned from conversation
@@ -53,10 +55,26 @@ class MemoryModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)  # allows ORM mapping
 
 
-async def _memory_in_scope(db: AsyncSession, memory_id: str, user_id: str, visible_ids: set[str] | None) -> Memory:
-    """The user's memory with this id; with ``visible_ids``, only when the chat may see it."""
+class MemoryUserResponse(MemoryModel):
+    user: UserIdNameResponse | None = None
+
+
+async def _memory_in_scope(
+    db: AsyncSession,
+    memory_id: str,
+    user_id: str,
+    visible_ids: set[str] | None,
+    folder_id: str | None = None,
+) -> Memory:
+    """A memory the caller may change; with ``visible_ids``, only one the chat's policy can see."""
     memory = await db.get(Memory, memory_id)
-    if not memory or memory.user_id != user_id or (visible_ids is not None and memory_id not in visible_ids):
+    if not memory or (visible_ids is not None and memory_id not in visible_ids):
+        raise ValueError(f'Memory not found: {memory_id}')
+    if visible_ids is None:
+        allowed = (memory.folder_id == folder_id) if memory.folder_id else (memory.user_id == user_id)
+    else:
+        allowed = memory.user_id == user_id or (folder_id is not None and memory.folder_id == folder_id)
+    if not allowed:
         raise ValueError(f'Memory not found: {memory_id}')
     return memory
 
@@ -150,6 +168,7 @@ class MemoriesTable:
                 return None
 
     async def get_memories_by_user_id(self, user_id: str, db: AsyncSession | None = None) -> list[MemoryModel]:
+        """Everything the user added: their account memories and the ones they added to folders."""
         async with get_async_db_context(db) as db:
             try:
                 result = await db.execute(select(Memory).filter_by(user_id=user_id))
@@ -157,6 +176,12 @@ class MemoriesTable:
                 return [MemoryModel.model_validate(memory) for memory in memories]
             except Exception:
                 return None
+
+    async def get_memories_by_folder_id(
+        self, folder_id: str, db: AsyncSession | None = None
+    ) -> list[MemoryUserResponse]:
+        """The folder's memories, whoever added them."""
+        return await self._get_memories_with_users(Memory.folder_id == folder_id, db=db)
 
     async def get_chat_memories(
         self,
@@ -168,11 +193,12 @@ class MemoriesTable:
         include_account: bool | None = None,
         folder_ids: list[str] | None = None,
         chat_id: str | None = None,
-    ) -> list[MemoryModel]:
+    ) -> list[MemoryUserResponse]:
         """What a chat can see: the account, folder and chat sources its memory policy enables.
 
-        ``folder_id``/``folder_only`` are the legacy two-source form; callers with a resolved policy pass
-        ``include_account``, ``folder_ids`` (root to leaf) and ``chat_id`` instead.
+        Folder memories belong to their folder, so they are included whoever added them; account and chat
+        memories stay private to ``user_id``. ``folder_id``/``folder_only`` are the legacy two-source form;
+        callers with a resolved policy pass ``include_account``, ``folder_ids`` (root to leaf) and ``chat_id``.
         """
         if include_account is None:
             include_account = not folder_only
@@ -181,17 +207,28 @@ class MemoriesTable:
 
         conditions = []
         if include_account:
-            conditions.append(and_(Memory.folder_id.is_(None), Memory.chat_id.is_(None)))
+            conditions.append(and_(Memory.user_id == user_id, Memory.folder_id.is_(None), Memory.chat_id.is_(None)))
         if folder_ids:
             conditions.append(and_(Memory.folder_id.in_(folder_ids), Memory.chat_id.is_(None)))
         if chat_id:
-            conditions.append(Memory.chat_id == chat_id)
+            conditions.append(and_(Memory.user_id == user_id, Memory.chat_id == chat_id))
         if not conditions:
             return []
 
+        return await self._get_memories_with_users(or_(*conditions), db=db)
+
+    async def _get_memories_with_users(self, condition, db: AsyncSession | None = None) -> list[MemoryUserResponse]:
         async with get_async_db_context(db) as db:
-            result = await db.execute(select(Memory).filter(Memory.user_id == user_id, or_(*conditions)))
-            return [MemoryModel.model_validate(memory) for memory in result.scalars().all()]
+            result = await db.execute(
+                select(Memory, User.name).outerjoin(User, User.id == Memory.user_id).filter(condition)
+            )
+            return [
+                MemoryUserResponse(
+                    **MemoryModel.model_validate(memory).model_dump(),
+                    user=UserIdNameResponse(id=memory.user_id, name=name) if name is not None else None,
+                )
+                for memory, name in result.all()
+            ]
 
     async def get_memory_by_id(self, id: str, db: AsyncSession | None = None) -> MemoryModel | None:
         async with get_async_db_context(db) as db:
@@ -213,9 +250,10 @@ class MemoriesTable:
                 return False
 
     async def delete_memories_by_user_id(self, user_id: str, db: AsyncSession | None = None) -> bool:
+        """Delete the user's account and chat memories. Memories they added to a folder stay with the folder."""
         async with get_async_db_context(db) as db:
             try:
-                await db.execute(delete(Memory).filter_by(user_id=user_id))
+                await db.execute(delete(Memory).filter_by(user_id=user_id, folder_id=None))
                 await db.commit()
 
                 return True
@@ -270,11 +308,17 @@ class MemoriesTable:
         self,
         user_id: str,
         operations: list[dict],
+        folder_id: str | None = None,
         db: AsyncSession | None = None,
         visible_ids: set[str] | None = None,
         required_chat_id: str | None = None,
     ) -> list[dict]:
-        """Apply memory operations, requiring and locking the chat a write belongs to when one is named."""
+        """Apply memory operations, requiring and locking the chat a write belongs to when one is named.
+
+        When ``visible_ids`` is given (policy-scoped writes), edits are limited to those memories.
+        Otherwise folder memories change only with matching ``folder_id``, and account/chat memories
+        only for their owner.
+        """
         now = int(time.time())
         results: list[dict] = []
 
@@ -299,16 +343,18 @@ class MemoriesTable:
                     content = operation.get('content', '').strip()
                     memory_type = self.normalize_memory_type(operation.get('type'))
                     path = operation.get('path')
-                    folder_id = operation.get('folder_id')
+                    target_folder_id = operation['folder_id'] if 'folder_id' in operation else folder_id
                     chat_id = operation.get('chat_id')
+                    # Folder memories are shared across the folder, so duplicates match whoever added them.
+                    owner = {} if target_folder_id else {'user_id': user_id}
                     result = await db.execute(
                         select(Memory).filter_by(
-                            user_id=user_id,
                             content=content,
                             type=memory_type,
                             path=path,
-                            folder_id=folder_id,
+                            folder_id=target_folder_id,
                             chat_id=chat_id,
+                            **owner,
                         )
                     )
                     existing = result.scalars().first()
@@ -328,7 +374,7 @@ class MemoriesTable:
                         user_id=user_id,
                         type=memory_type,
                         path=path,
-                        folder_id=folder_id,
+                        folder_id=target_folder_id,
                         chat_id=chat_id,
                         content=content,
                         meta=operation.get('meta'),
@@ -344,7 +390,7 @@ class MemoriesTable:
                 elif action == 'replace':
                     memory_id = operation.get('id')
                     content = operation.get('content', '').strip()
-                    memory = await _memory_in_scope(db, memory_id, user_id, visible_ids)
+                    memory = await _memory_in_scope(db, memory_id, user_id, visible_ids, folder_id)
 
                     memory.content = content
                     if operation.get('type') is not None:
@@ -361,7 +407,7 @@ class MemoriesTable:
 
                 elif action == 'move':
                     memory_id = operation.get('id')
-                    memory = await _memory_in_scope(db, memory_id, user_id, visible_ids)
+                    memory = await _memory_in_scope(db, memory_id, user_id, visible_ids, folder_id)
 
                     memory.path = operation.get('path')
                     if operation.get('meta') is not None:
@@ -374,10 +420,10 @@ class MemoriesTable:
 
                 elif action == 'remove':
                     memory_id = operation.get('id')
-                    memory = await _memory_in_scope(db, memory_id, user_id, visible_ids)
+                    memory = await _memory_in_scope(db, memory_id, user_id, visible_ids, folder_id)
 
                     await db.delete(memory)
-                    results.append({'action': action, 'status': 'deleted', 'id': memory_id})
+                    results.append({'action': action, 'status': 'deleted', 'id': memory_id, 'user_id': memory.user_id})
 
                 else:
                     raise ValueError(f'Unsupported memory operation: {action}')

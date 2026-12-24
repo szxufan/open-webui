@@ -13,7 +13,7 @@ from open_webui.models.config import Config
 from open_webui.models.folders import FolderModel, Folders
 from open_webui.models.memories import Memories, MemoryModel
 from open_webui.utils.access_control import has_permission
-from open_webui.utils.access_control.folders import has_folder_access
+from open_webui.utils.access_control.folders import has_folder_access, has_folder_write_access
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_content_from_message, get_last_user_message_item
@@ -47,7 +47,9 @@ def memory_vector_text(content: str, path: str | None = None) -> str:
 
 
 def memory_label(memory) -> str:
-    return f'{memory.path}: {memory.content}' if memory.path else memory.content
+    label = f'{memory.path}: {memory.content}' if memory.path else memory.content
+    user = getattr(memory, 'user', None)
+    return f'{label} (added by {user.name})' if memory.folder_id and user else label
 
 
 def _path_parts(path: str | None) -> list[str]:
@@ -258,7 +260,7 @@ async def get_memory_folder(user, metadata: dict | None) -> FolderModel | None:
     """The folder a chat's memories belong to: the saved chat's folder, else the one a temporary chat names."""
     metadata = metadata or {}
     chat_id = metadata.get('chat_id')
-    folder_id = await Chats.get_chat_folder_id(chat_id, user.id) if is_saved_chat_id(chat_id) else None
+    folder_id = await Chats.get_chat_folder_id(chat_id, None) if is_saved_chat_id(chat_id) else None
     folder_id = folder_id or metadata.get('folder_id')
     folder = await Folders.get_folder_by_id(folder_id) if folder_id else None
     if not folder or (user.role != 'admin' and not await has_folder_access(user.id, folder, 'read', db=None)):
@@ -448,6 +450,9 @@ async def scoped_memory_operations(user, metadata: dict | None, operations: list
     if not policy.write_target and any(operation.get('action') == 'add' for operation in operations):
         raise HTTPException(status_code=403, detail='Adding memories is disabled for this chat')
     folder_id, chat_id = policy.write_scope()
+    if folder_id and any(operation.get('action') == 'add' for operation in operations):
+        if user.role != 'admin' and not await has_folder_write_access(user.id, folder_id):
+            raise HTTPException(status_code=403, detail='Adding memories is not permitted in this folder')
     for operation in operations:
         if operation.get('action') == 'add':
             operation['folder_id'] = folder_id
@@ -666,7 +671,10 @@ def validate_memory_operations(form_data) -> list[dict]:
             op['content'] = clean_memory_content(op.get('content'))
             if op.get('type') is not None:
                 op['type'] = Memories.normalize_memory_type(op.get('type'))
-            op['path'] = clean_memory_path(op.get('path'))
+            if op.get('path') is None:
+                op.pop('path')  # Left out: keep the saved path. An empty one clears it.
+            else:
+                op['path'] = clean_memory_path(op.get('path'))
         elif action == 'move':
             if not op.get('id'):
                 raise HTTPException(status_code=400, detail='Memory id is required for move')
@@ -709,7 +717,7 @@ def memory_source(memory) -> str:
 
 def _recall_sections(memories, sources: dict[str, str], query: str):
     """Lines to recall from the stored memories, by section: account, chat and each folder on their own."""
-    # The two context sections mix sources, so each section also records the sources it drew on.
+    # The neighborhood and context sections mix sources, so each section also records the sources it drew on.
     sections = {'account': [], 'chat': [], 'neighborhood': [], 'context': []}
     section_sources = {key: set() for key in sections}
     seen_ids = set()
@@ -733,7 +741,7 @@ def _recall_sections(memories, sources: dict[str, str], query: str):
     return sections, section_sources, seen_ids
 
 
-def _add_vector_results(results, sections, section_sources, seen_ids, visible_ids, sources) -> None:
+def _add_vector_results(results, memories_by_id, sections, section_sources, seen_ids, visible_ids, sources) -> None:
     """Add the vector search's hits to the sections, keeping only those that belong to a visible source."""
     if not (results and hasattr(results, 'documents') and results.documents):
         return
@@ -749,21 +757,19 @@ def _add_vector_results(results, sections, section_sources, seen_ids, visible_id
         if results.ids and results.ids[0] and len(results.ids[0]) > doc_idx:
             memory_id = results.ids[0][doc_idx]
         # A hit outside the enabled sources, or one that cannot be attributed to a source, is dropped.
-        if memory_id in seen_ids or memory_id not in visible_ids:
+        if memory_id in seen_ids or memory_id not in visible_ids or memory_id not in memories_by_id:
             continue
         seen_ids.add(memory_id)
 
-        content = str(doc)
-        if metadata.get('path') and content.startswith(f'{metadata.get("path")}\n'):
-            content = content[len(metadata.get('path')) + 1 :]
-        label = f'{metadata.get("path")}: {content}' if metadata.get('path') else content
-        key = sources[memory_id] if Memories.normalize_memory_type(metadata.get('type')) == 'user' else 'context'
+        memory = memories_by_id[memory_id]
+        key = memory_source(memory) if memory.type == 'user' else 'context'
+        label = memory_label(memory)
         sections.setdefault(key, []).append(label)
         section_sources.setdefault(key, set()).add(sources[memory_id])
 
 
-def _render_recall(policy: MemoryPolicy, sections: dict, section_sources: dict, sent: str):
-    """The sections as titled parts without lines already in `sent`, with every source they drew on."""
+def _render_recall(policy: MemoryPolicy, sections: dict, sent: str) -> list[tuple[str, str, list[str]]]:
+    """The non-sent section labels as ``(source_key, title, labels)`` triples, in display order."""
     folder_names = {folder.id: folder.name for folder, _ in policy.folders}
     titles = {'account': 'User Memory', 'chat': 'Chat Memory', 'context': 'Relevant Context'}
 
@@ -774,7 +780,6 @@ def _render_recall(policy: MemoryPolicy, sections: dict, section_sources: dict, 
         return titles.get(key, 'Memory Neighborhood')
 
     parts = []
-    used_sources = set()
     order = [
         'account',
         *(folder_memory_target(folder_id) for folder_id in folder_names),
@@ -783,17 +788,27 @@ def _render_recall(policy: MemoryPolicy, sections: dict, section_sources: dict, 
         'context',
     ]
     for source_key in order:
-        if not sections.get(source_key):
-            continue
-        ordered = sorted(
-            (memory for memory in sections[source_key] if f'- {memory}\n' not in sent),
-            key=lambda memory: (memory.casefold(), memory),
-        )
-        if not ordered:
-            continue
-        parts.append((source_key, f'[{title(source_key)}]\n' + '\n'.join(f'- {memory}' for memory in ordered)))
-        used_sources |= section_sources[source_key]
-    return parts, used_sources
+        labels = [label for label in sections.get(source_key, []) if f'- {label}\n' not in sent]
+        if labels:
+            parts.append((source_key, title(source_key), labels))
+    return parts
+
+
+def _render_memory_parts(parts: list[tuple[str, list[str]]], limit: int) -> str:
+    """Render memory sections within `limit` chars, keeping whole memories in the order given."""
+    remaining_chars = limit + 2  # the first section has no leading blank line
+    rendered_parts = []
+    for title, labels in parts:
+        kept = []
+        for label in labels:
+            label_chars = len(f'\n- {label}') + (0 if kept else len(f'\n\n[{title}]'))
+            if label_chars <= remaining_chars:
+                kept.append(label)
+                remaining_chars -= label_chars
+        if kept:
+            ordered = sorted(kept, key=lambda memory: (memory.casefold(), memory))
+            rendered_parts.append(f'[{title}]\n' + '\n'.join(f'- {memory}' for memory in ordered))
+    return '\n\n'.join(rendered_parts)
 
 
 async def recall_memories(
@@ -824,22 +839,25 @@ async def recall_memories(
         return ''
 
     memories = await policy.visible_memories(user.id)
+    memories_by_id = {memory.id: memory for memory in memories}
     visible_ids = {memory.id for memory in memories}
     sources = {memory.id: memory_source(memory) for memory in memories}
     results = None
     if memories:
         try:
-            from open_webui.routers.memories import QueryMemoryForm, query_memory
+            from open_webui.routers.memories import QueryMemoryForm, query_memory_rows
 
-            # Other sources' memories are dropped below, so ask for more than are kept.
-            results = await query_memory(request, QueryMemoryForm(content=query, k=16), user)
+            # Memories from disabled sources are dropped below, so ask for more than are kept.
+            results = await query_memory_rows(
+                request, QueryMemoryForm(content=query, k=16), user, memories=memories
+            )
         except Exception as e:
             log.debug(e)
 
     sections, section_sources, seen_ids = _recall_sections(memories, sources, query)
-    _add_vector_results(results, sections, section_sources, seen_ids, visible_ids, sources)
+    _add_vector_results(results, memories_by_id, sections, section_sources, seen_ids, visible_ids, sources)
 
-    parts, used_sources = _render_recall(policy, sections, section_sources, sent)
+    parts = _render_recall(policy, sections, sent)
     if not parts:
         return ''
 
@@ -853,17 +871,23 @@ async def recall_memories(
     except Exception:
         context_limit = 2000
 
-    user_parts = [text for key, text in parts if key in {'account', 'chat'}]
-    context_parts = [text for key, text in parts if key not in {'account', 'chat'}]
+    user_parts = [(title, labels) for key, title, labels in parts if key in {'account', 'chat'}]
+    context_parts = [(title, labels) for key, title, labels in parts if key not in {'account', 'chat'}]
     rendered = '\n\n'.join(
-        [
-            '\n\n'.join(user_parts)[:user_limit],
-            '\n\n'.join(context_parts)[:context_limit],
-        ]
+        part
+        for part in (
+            _render_memory_parts(user_parts, user_limit),
+            _render_memory_parts(context_parts, context_limit),
+        )
+        if part
     ).strip()
     if not rendered:
         return ''
 
+    used_sources = set()
+    for key, title, _labels in parts:
+        if f'[{title}]\n' in rendered:
+            used_sources |= section_sources.get(key, set())
     return render_memory_context(rendered, used_sources)
 
 
@@ -988,7 +1012,8 @@ async def _review_memory(
         return
     existing_memories = await policy.visible_memories(user.id)
     existing_lines = [
-        f'- id={memory.id} type={memory.type} path={memory.path or ""} content={memory.content}'
+        f'- id={memory.id} scope={"chat" if memory.chat_id else ("folder" if memory.folder_id else "account")} '
+        f'type={memory.type} path={memory.path or ""} content={memory.content}'
         for memory in (existing_memories or [])[:80]
     ]
 
@@ -997,18 +1022,29 @@ async def _review_memory(
         assistant_content = ''
 
     model_id = model.get('id') if isinstance(model, dict) else form_data.get('model')
+    in_folder = bool(policy.write_target and policy.write_target.startswith(FOLDER_TARGET_PREFIX))
     operations = await _generate_memory_operations(
         request=request,
         user=user,
         model_id=model_id,
         metadata=metadata,
+        in_folder=in_folder,
         existing_text='\n'.join(existing_lines) if existing_lines else '(none)',
         transcript=_review_transcript(messages, assistant_content),
     )
     if operations and await _review_memory_chat_exists(metadata):
-        from open_webui.routers.memories import UpdateMemoriesForm, update_memories
+        from open_webui.utils.auth import get_verified_user_by_id
 
-        await update_memories(request, UpdateMemoriesForm(operations=operations, source='background_review'), user)
+        if not await get_verified_user_by_id(user.id):
+            return
+        from open_webui.routers.memories import UpdateMemoriesForm, apply_memory_updates
+
+        await apply_memory_updates(
+            request,
+            UpdateMemoriesForm(operations=operations, source='background_review'),
+            user,
+            metadata=metadata,
+        )
 
 
 async def _generate_memory_operations(
@@ -1017,11 +1053,18 @@ async def _generate_memory_operations(
     user,
     model_id: str,
     metadata: dict,
+    in_folder: bool,
     existing_text: str,
     transcript: str,
 ) -> list[dict[str, Any]]:
     from open_webui.utils.chat import generate_chat_completion
 
+    folder_rule = (
+        '\n- Added memories are shared with everyone who can open this folder. '
+        'Do not copy personal details from scope=account memories into them.'
+        if in_folder
+        else ''
+    )
     review_prompt = f"""Review the completed conversation turn and decide whether long-term memory should change.
 
 Memory types:
@@ -1036,7 +1079,7 @@ Rules:
 - Use path when there is a clear path for the memory.
 - Leave path empty when there is no clear place for the memory.
 - Prefer replace/move/remove over duplicate add when an existing memory should change.
-- Do not invent type, status, trait, score, importance, or stability schemas.
+- Do not invent type, status, trait, score, importance, or stability schemas.{folder_rule}
 - Return only JSON in this shape:
   {{"operations":[
     {{"action":"add","type":"user|context","path":"...","content":"..."}},

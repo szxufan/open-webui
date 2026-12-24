@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, onMount } from 'svelte';
 	import type { Writable } from 'svelte/store';
 	import type { i18n as I18n } from 'i18next';
@@ -33,7 +34,7 @@
 
 	const saveMemoryPolicy = async () => {
 		const memory_policy = { default_enabled: useByDefault };
-		const updated = await updateFolderById(localStorage.token, folder.id, {
+		const updated = await updateFolderById(getAccessToken(), folder.id, {
 			data: { memory_policy }
 		}).catch((error) => {
 			toast.error(`${error}`);
@@ -56,6 +57,7 @@
 		content: string;
 		path?: string | null;
 		folder_id?: string | null;
+		user?: { name: string } | null;
 		updated_at?: number;
 	};
 
@@ -72,14 +74,12 @@
 
 	const loadMemories = async () => {
 		loading = true;
-		const all: Memory[] =
-			(await getMemories(localStorage.token).catch((error) => {
+		const folderMemories: Memory[] =
+			(await getMemories(getAccessToken(), folder.id).catch((error) => {
 				toast.error(`${error}`);
 				return [];
 			})) ?? [];
-		memories = all
-			.filter((memory) => memory.folder_id === folder.id)
-			.sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0));
+		memories = folderMemories.sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0));
 		loading = false;
 	};
 
@@ -120,6 +120,10 @@
 			{$i18n.t('Add Memory')}
 		</button>
 	</div>
+
+	<p class="text-[0.6875rem] text-base-400 dark:text-base-600">
+		{$i18n.t('Everyone with access to this folder shares these memories.')}
+	</p>
 
 	<div bind:this={memoryListElement}>
 		{#if loading}
@@ -162,7 +166,7 @@
 			memoryListElement,
 			selectedMemory,
 			async (memory) => {
-				const deleted = await deleteMemoryById(localStorage.token, memory.id).catch((error) => {
+				const deleted = await deleteMemoryById(getAccessToken(), memory.id).catch((error) => {
 					toast.error(`${error}`);
 					return null;
 				});

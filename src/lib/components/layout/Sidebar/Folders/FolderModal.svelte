@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAccessToken } from '$lib/stores/session';
 	import { getContext, createEventDispatcher, onMount, onDestroy, tick } from 'svelte';
 	import type { Writable } from 'svelte/store';
 	import type { i18n as I18n } from 'i18next';
@@ -23,7 +24,7 @@
 	import { toast } from 'svelte-sonner';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
-	import { baseModels, user, config, settings, imageModels } from '$lib/stores';
+	import { baseModels, user, config, mobile, settings, imageModels } from '$lib/stores';
 	import { getModels } from '$lib/apis';
 	import ModelSelector from '$lib/components/chat/ModelSelector/Selector.svelte';
 	import FolderOpen from '$lib/components/icons/FolderOpen.svelte';
@@ -102,7 +103,7 @@
 
 		modelTimer = setTimeout(async () => {
 			try {
-				const available = await getModels(localStorage.token, false, false, {
+				const available = await getModels(getAccessToken(), false, false, {
 					machineId,
 					cwd: cwd.trim()
 				});
@@ -302,7 +303,7 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 			method: 'POST',
 			headers: {
 				'Content-Type': 'application/json',
-				Authorization: `Bearer ${localStorage.token}`
+				Authorization: `Bearer ${getAccessToken()}`
 			},
 			body: JSON.stringify({
 				model: modelId,
@@ -384,7 +385,7 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 				? `${base}, ${style}, square profile photo, head-and-shoulders framing, sharp focus, no text, no letters, no numbers, no watermark`
 				: `${base}, ${style}, square profile avatar icon, centered composition, simple clean background, high contrast, no text, no letters, no numbers, no watermark`;
 			const result = await imageGenerations(
-				localStorage.token,
+				getAccessToken(),
 				imagePrompt,
 				meta.avatar_image_model || undefined,
 				'1024x1024'
@@ -414,6 +415,12 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 
 		if ((data?.files ?? []).some((file) => file.status === 'uploading')) {
 			toast.error($i18n.t('Please wait until all files are uploaded.'));
+			loading = false;
+			return;
+		}
+
+		if ((data?.files ?? []).some((file) => file.status === 'error')) {
+			toast.error($i18n.t('Remove the files that failed to upload.'));
 			loading = false;
 			return;
 		}
@@ -449,7 +456,7 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 	const init = async () => {
 		folder = null;
 		if (folderId) {
-			folder = await getFolderById(localStorage.token, folderId).catch((error) => {
+			folder = await getFolderById(getAccessToken(), folderId).catch((error) => {
 				toast.error(`${error}`);
 				return null;
 			});
@@ -479,13 +486,14 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 		}
 
 		if (canGenerateAvatar && $imageModels === null) {
-			imageModels.set(await getImageModels(localStorage.token).catch(() => []));
+			imageModels.set(await getImageModels(getAccessToken()).catch(() => []));
 		}
 
 		focusInput();
 	};
 
 	const focusInput = async () => {
+		if ($mobile) return;
 		await tick();
 		const input = document.getElementById('folder-name') as HTMLInputElement;
 		if (input) {
@@ -694,7 +702,6 @@ Return ONLY the subject description text. No JSON, no markdown, no quotes, no co
 							ariaLabel={$i18n.t('Description')}
 							className="w-full text-sm bg-transparent placeholder:text-base-300 dark:placeholder:text-base-700 outline-hidden"
 							placeholder={$i18n.t('Enter description')}
-							maxSize={200}
 							bind:value={data.description}
 						/>
 					</div>
