@@ -6,6 +6,7 @@
 	import { getModels } from '$lib/apis';
 	import { getFolders } from '$lib/apis/folders';
 	import Emoji from '$lib/components/common/Emoji.svelte';
+	import PageTitle from '$lib/components/common/PageTitle.svelte';
 	import {
 		getSubagents,
 		createSubagent,
@@ -166,6 +167,8 @@
 		return found?.name && found.name !== modelId ? `${found.name}（${modelId}）` : modelId;
 	};
 </script>
+
+<PageTitle title="协作子代理" />
 
 {#if !canView}
 	<div class="py-16 text-center text-sm text-base-500 dark:text-base-400">
