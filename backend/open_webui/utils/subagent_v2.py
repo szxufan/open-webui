@@ -13,7 +13,7 @@ from open_webui.internal.db import get_async_db_context
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import Chat, ChatForm, Chats
 from open_webui.models.folders import Folders
-from open_webui.models.subagent_v2 import SubagentV2, SubagentV2Session
+from open_webui.models.subagent_v2 import SubagentV2, SubagentV2Session, SubagentV2SessionModel
 from open_webui.models.users import UserModel
 from open_webui.runs import create_run
 from open_webui.utils.json_codec import JSONCodec
@@ -55,6 +55,29 @@ async def _emit_children(chat_id: str, user_id: str) -> None:
         {'chat_id': chat_id, 'data': {'type': 'chat:children'}},
         room=f'user:{user_id}',
     )
+
+
+async def _emit_sidebar_refresh(user_id: str, folder_id: str | None, chat_id: str) -> None:
+    if not folder_id:
+        return
+    from open_webui.socket.main import sio
+
+    await sio.emit(
+        'events',
+        {
+            'chat_id': chat_id,
+            'data': {'type': 'chat:list', 'data': {'chat_id': chat_id, 'folder_id': folder_id}},
+        },
+        room=f'user:{user_id}',
+    )
+
+
+async def _notify_session_folders(session: SubagentV2Session | None) -> None:
+    if not session:
+        return
+    for folder_id in dict.fromkeys([session.target_folder_id, session.source_folder_id]):
+        if folder_id:
+            await _emit_sidebar_refresh(session.user_id, folder_id, session.chat_id)
 
 
 def _now() -> int:
@@ -191,6 +214,7 @@ async def _get_session(session_id: str, user_id: str) -> SubagentV2Session | Non
 
 
 async def _update_session_status(session_id: str, status: str) -> None:
+    updated_session = None
     async with get_async_db_context() as db:
         result = await db.execute(select(SubagentV2Session).where(SubagentV2Session.id == session_id))
         session = result.scalars().first()
@@ -198,6 +222,8 @@ async def _update_session_status(session_id: str, status: str) -> None:
             session.status = status
             session.updated_at = _now()
             await db.commit()
+            updated_session = SubagentV2SessionModel.model_validate(session)
+    await _notify_session_folders(updated_session)
 
 
 async def get_subagent_v2_tool_targets(request: Any, user: UserModel, chat_id: str | None) -> list[dict]:
@@ -426,6 +452,9 @@ async def _create_new_child_ids(
             )
         )
         await db.commit()
+    await _emit_sidebar_refresh(user.id, agent.folder_id, chat_id)
+    await _emit_sidebar_refresh(user.id, source_folder.id, chat_id)
+
     return {
         'session_id': session_id,
         'chat_id': chat_id,

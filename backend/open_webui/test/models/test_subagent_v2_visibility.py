@@ -33,6 +33,11 @@ async def db(monkeypatch):
 
     monkeypatch.setattr(chats_module, 'get_async_db_context', context)
     monkeypatch.setattr(chat_messages_module, 'get_async_db_context', context)
+
+    async def no_tags(*args, **kwargs):
+        return {}
+
+    monkeypatch.setattr(chats_module.Tags, 'get_tags_by_resources', no_tags)
     monkeypatch.setattr(runtime, 'get_async_db_context', context)
 
     session.add_all(
@@ -199,3 +204,59 @@ async def test_strict_delete_count_unread_sets_and_sql_subquery_consistency(db):
     assert 'shared-child' in fa_sets['FA']
     fb_sets = await Chats.get_unread_chat_ids_by_folder_ids(USER, ['FB'])
     assert 'shared-child' in fb_sets['FB']
+
+
+@pytest.mark.asyncio
+async def test_sidebar_shared_folder_endpoints_return_v2_sessions_and_consistent_totals(db):
+    a = await db.get(SubagentV2, 'A')
+    a.allowed_folder_ids = ['FB']
+    await db.commit()
+
+    # Non-workspace sidebar mode: getSharedFolderChats calls these two methods.
+    fb_rows = await Chats.get_all_chats_by_folder_id('FB', skip=0, limit=10, user_id=USER)
+    assert {row['id'] for row in fb_rows} == {'foreign-chat', 'shared-child'}
+    assert await Chats.count_all_chats_by_folder_id('FB', user_id=USER) == 2
+
+    # Another user's internal V2 session must never be projected into this viewer's sidebar.
+    db.add_all(
+        [
+            Chat(
+                id='foreign-v2',
+                user_id='other-user',
+                title='foreign internal',
+                chat={},
+                folder_id='FB',
+                meta={'internal': True, 'agent_v2': {}},
+                archived=False,
+                created_at=1,
+                updated_at=1,
+            ),
+            SubagentV2Session(
+                id='foreign-s',
+                user_id='other-user',
+                agent_id='b',
+                agent_name='b',
+                chat_id='foreign-v2',
+                source_folder_id='X',
+                target_folder_id='FB',
+                call_chain=[],
+                status='completed',
+                created_at=1,
+                updated_at=1,
+            ),
+        ]
+    )
+    await db.commit()
+    fb_rows_after = await Chats.get_all_chats_by_folder_id('FB', skip=0, limit=10, user_id=USER)
+    assert {row['id'] for row in fb_rows_after} == {'foreign-chat', 'shared-child'}
+    assert await Chats.count_all_chats_by_folder_id('FB', user_id=USER) == 2
+
+    # Source Folder A also sees the same internal child when mutually allowed.
+    fa_rows = await Chats.get_all_chats_by_folder_id('FA', skip=0, limit=10, user_id=USER)
+    assert {row['id'] for row in fa_rows} == {'normal-fa', 'shared-child'}
+    assert await Chats.count_all_chats_by_folder_id('FA', user_id=USER) == 2
+
+    # Workspace/board mode filters before paging and returns a matching total.
+    page, total = await Chats.get_folder_chat_page('FA', USER, skip=0, limit=10)
+    assert {row['id'] for row in page} == {'normal-fa', 'shared-child'}
+    assert total == 2

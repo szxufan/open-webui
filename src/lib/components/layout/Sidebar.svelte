@@ -1265,6 +1265,7 @@
 
 			await refreshChatRows();
 			if (eventData.folder_id) {
+				markFolderChatsDirty(eventData.folder_id);
 				await folderRegistry[eventData.folder_id]?.setFolderItems?.();
 			}
 		}

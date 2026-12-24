@@ -166,12 +166,20 @@ async def env(monkeypatch):
 
     monkeypatch.setattr(runtime, '_emit_children', emit)
 
+    notifications = []
+
+    async def emit_sidebar(user_id, folder_id, chat_id):
+        notifications.append((user_id, folder_id, chat_id))
+
+    monkeypatch.setattr(runtime, '_emit_sidebar_refresh', emit_sidebar)
+
     request = SimpleNamespace(
         app=SimpleNamespace(state=SimpleNamespace(MODELS={'worker': {'id': 'worker'}}, redis=None))
     )
     yield SimpleNamespace(
         session=session,
         request=request,
+        notifications=notifications,
         source_chat=source_chat,
         target_chat=target_chat,
         chats=chats,
@@ -233,6 +241,8 @@ async def test_new_session_is_saved_with_source_identity_and_target_folder(env, 
     assert row.target_folder_id == 'FB'
     assert row.chat_id == captured['chat_id']
     assert row.status == 'running'  # mocked execution did not touch persistence
+    assert ('user-1', 'FB', captured['chat_id']) in env.notifications
+    assert ('user-1', 'FA', captured['chat_id']) in env.notifications
 
 
 @pytest.mark.asyncio
@@ -441,6 +451,7 @@ async def test_execution_uses_completion_handler_target_folder_and_identity(env,
     assert handler_payload['skill_ids'] == ['skill-1']
     stored = await env.session.get(SubagentV2Session, turn['session_id'])
     assert stored.status == 'completed'
+    assert (USER, 'FB', turn['chat_id']) in env.notifications
 
 
 @pytest.mark.asyncio

@@ -785,8 +785,9 @@ async def get_shared_folder_chats(
             sort_dir=sort_dir,
             unread_for_user_id=user.id,
             db=db,
+            user_id=user.id,
         )
-        total = await Chats.count_all_chats_by_folder_id(id, db=db) if page is not None else len(chats)
+        total = await Chats.count_all_chats_by_folder_id(id, db=db, user_id=user.id) if page is not None else len(chats)
     participant_ids = await Chats.get_participant_ids_by_chat_ids([chat['id'] for chat in chats], db=db)
     user_ids = {chat['user_id'] for chat in chats}
     user_ids.update(uid for ids in participant_ids.values() for uid in ids)

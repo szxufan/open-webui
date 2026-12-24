@@ -2572,14 +2572,19 @@ class ChatTable:
         sort_dir: str = 'desc',
         unread_for_user_id: str | None = None,
         db: AsyncSession | None = None,
+        user_id: str | None = None,
     ) -> list[dict]:
-        """Get chats in a folder across ALL users. Returns dicts with user_id."""
+        """Get chats in a folder across users; when user_id is set include its visible V2 AI sessions."""
         async with get_async_db_context(db) as session:
+            visibility = (
+                await self._folder_chat_visibility_condition([folder_id], user_id, db=session)
+                if user_id
+                else and_(Chat.folder_id == folder_id, Chat.meta['internal'].as_boolean().is_not(True))
+            )
             stmt = (
                 select(Chat.id, Chat.title, Chat.user_id, Chat.updated_at, Chat.created_at, Chat.last_read_at)
-                .filter_by(folder_id=folder_id)
                 .filter_by(archived=False)
-                .where(Chat.meta['internal'].as_boolean().is_not(True))
+                .where(visibility)
             )
             stmt = stmt.order_by(*chat_list_order(sort_by, sort_dir, unread_for_user_id))
 
@@ -2631,12 +2636,13 @@ class ChatTable:
         status_ids: list[str] | None = None,
         valid_status_ids: tuple[str, ...] = (),
         priority_ids: list[str] | None = None,
+        visibility=None,
     ) -> list:
-        conditions = [
-            Chat.folder_id == folder_id,
-            Chat.archived.is_(False),
-            Chat.meta['internal'].as_boolean().is_not(True),
-        ]
+        conditions = [Chat.archived.is_(False)]
+        if visibility is not None:
+            conditions.append(visibility)
+        else:
+            conditions.extend([Chat.folder_id == folder_id, Chat.meta['internal'].as_boolean().is_not(True)])
 
         # Same matching as the sidebar search: the phrase, or every term.
         phrase = chat_search_content_query(search)
@@ -2704,8 +2710,16 @@ class ChatTable:
         """A page of a folder's chats for the list and board views, filtered before paging."""
         async with get_async_db_context(db) as session:
             dialect_name = (await session.connection()).dialect.name
+            visibility = await self._folder_chat_visibility_condition([folder_id], user_id, db=session)
             conditions = self._folder_chat_conditions(
-                folder_id, dialect_name, search, tag_ids, status_ids, valid_status_ids, priority_ids
+                folder_id,
+                dialect_name,
+                search,
+                tag_ids,
+                status_ids,
+                valid_status_ids,
+                priority_ids,
+                visibility=visibility,
             )
 
             if user_ids:
@@ -2927,14 +2941,15 @@ class ChatTable:
         self,
         folder_id: str,
         db: AsyncSession | None = None,
+        user_id: str | None = None,
     ) -> int:
         async with get_async_db_context(db) as session:
-            stmt = (
-                select(func.count(Chat.id))
-                .filter_by(folder_id=folder_id)
-                .filter_by(archived=False)
-                .where(Chat.meta['internal'].as_boolean().is_not(True))
+            visibility = (
+                await self._folder_chat_visibility_condition([folder_id], user_id, db=session)
+                if user_id
+                else and_(Chat.folder_id == folder_id, Chat.meta['internal'].as_boolean().is_not(True))
             )
+            stmt = select(func.count(Chat.id)).filter_by(archived=False).where(visibility)
             result = await session.execute(stmt)
             return result.scalar_one()
 
