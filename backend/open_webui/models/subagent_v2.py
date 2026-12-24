@@ -1,5 +1,7 @@
 """User-scoped Subagent V2 definitions and execution session records."""
 
+from __future__ import annotations
+
 import logging
 import time
 from typing import Any

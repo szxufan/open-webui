@@ -174,3 +174,22 @@ async def test_user_feature_permission_is_enforced(api, monkeypatch):
     with pytest.raises(HTTPException) as error:
         await api.module.list_subagents(api.request, user)
     assert error.value.status_code == 403
+
+
+def test_all_subagent_v2_annotations_resolve():
+    import types
+    import typing
+
+    classes = (
+        models.SubagentV2s,
+        models.SubagentV2Sessions,
+        models.SubagentV2Form,
+        models.SubagentV2UpdateForm,
+        models.SubagentV2Model,
+        models.SubagentV2SessionModel,
+    )
+    for cls in classes:
+        typing.get_type_hints(cls)
+        for fn in vars(cls).values():
+            if isinstance(fn, types.FunctionType):
+                typing.get_type_hints(fn)
