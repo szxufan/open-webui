@@ -41,6 +41,8 @@ async def communicate_with_subagent(
     session_id: str = '',
     title: str = '',
     background: bool = False,
+    file_ids: list[str] | None = None,
+    image_urls: list[str] | None = None,
     __request__: Request = None,
     __user__: dict = None,
     __chat_id__: str = None,
@@ -59,6 +61,8 @@ async def communicate_with_subagent(
     :param session_id: Optional existing session ID. Omit to create a new saved session.
     :param title: Short session title for a new session.
     :param background: Return immediately and deliver the report back to this chat when complete. Default false.
+    :param file_ids: Optional IDs of files or images attached to this chat (or owned by you) to give the subagent.
+    :param image_urls: Optional image URLs, such as URLs from previously generated images, to give the subagent.
     :return: The subagent's reply and session/chat IDs, or a dispatch handle when background is true.
     """
     if __request__ is None or not (__user__ or {}).get('id') or not __chat_id__:
@@ -81,4 +85,6 @@ async def communicate_with_subagent(
         background=background,
         source_message_id=__message_id__,
         metadata=__metadata__ or {},
+        file_ids=file_ids,
+        image_urls=image_urls,
     )

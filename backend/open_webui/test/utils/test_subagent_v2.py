@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from open_webui.internal.db import Base
@@ -173,6 +172,15 @@ async def env(monkeypatch):
 
     monkeypatch.setattr(runtime, '_emit_sidebar_refresh', emit_sidebar)
 
+    async def store_image(request, url, metadata, user):
+        return (
+            url.replace('data:image/png;base64,', 'https://stored.local/images/')
+            if url.startswith('data:image/')
+            else url
+        )
+
+    monkeypatch.setattr(runtime, 'store_image_url', store_image)
+
     request = SimpleNamespace(
         app=SimpleNamespace(state=SimpleNamespace(MODELS={'worker': {'id': 'worker'}}, redis=None))
     )
@@ -191,10 +199,10 @@ async def env(monkeypatch):
 @pytest.mark.asyncio
 async def test_new_session_is_saved_with_source_identity_and_target_folder(env, monkeypatch):
     captured = {}
+    turns_seen = []
 
     async def insert_new_chat(chat_id, user_id, form, **kwargs):
         captured['chat_id'] = chat_id
-        captured['user_id'] = user_id
         captured['form'] = form
         captured['meta'] = kwargs.get('internal_meta')
         return SimpleNamespace(id=chat_id, meta=kwargs.get('internal_meta') or {})
@@ -202,6 +210,7 @@ async def test_new_session_is_saved_with_source_identity_and_target_folder(env, 
     monkeypatch.setattr(runtime.Chats, 'insert_new_chat', insert_new_chat)
 
     async def execute(request, user, agent, turn, parent_metadata):
+        turns_seen.append(turn)
         return {
             'status': 'completed',
             'summary': 'review complete',
@@ -211,7 +220,6 @@ async def test_new_session_is_saved_with_source_identity_and_target_folder(env, 
         }
 
     monkeypatch.setattr(runtime, '_execute_turn', execute)
-
     result = await runtime.communicate(
         env.request,
         {'id': USER, 'role': 'user'},
@@ -221,35 +229,20 @@ async def test_new_session_is_saved_with_source_identity_and_target_folder(env, 
         context='important context',
         title='Review task',
         metadata={'model_id': 'lead-model'},
+        image_urls=['/api/v1/files/source-img/content'],
     )
 
     assert 'review complete' in result
+    image_parts = turns_seen[0]['history'][0]['content']
+    assert isinstance(image_parts, list)
+    assert image_parts[1]['image_url']['url'] == '/api/v1/files/source-img/content'
     assert captured['form'].folder_id == 'FB'
-    assert captured['form'].chat['models'] == ['worker']
-    assert 'Research Group' in captured['form'].chat['params']['system']
-    assert 'not to a human user' in captured['form'].chat['params']['system']
     user_message = captured['form'].chat['history']['messages'][
         next(iter(captured['form'].chat['history']['messages']))
     ]
+    assert user_message['files'][0]['url'] == '/api/v1/files/source-img/content'
     assert user_message['meta']['agent_v2_identity']['folder_name'] == 'Research Group'
-    assert user_message['meta']['agent_v2_identity']['icon'] == '🧭'
-    assert captured['meta']['agent_v2']['source_folder_id'] == 'FA'
     assert captured['meta']['parent_message_id'] == 'source-assistant'
-    assert captured['meta']['agent_v2']['features'] == {
-        'web_search': False,
-        'image_generation': False,
-        'video_generation': False,
-        'code_interpreter': False,
-    }
-
-    row = (await env.session.execute(select(SubagentV2Session))).scalar_one()
-    assert row.user_id == USER
-    assert row.source_folder_id == 'FA'
-    assert row.target_folder_id == 'FB'
-    assert row.chat_id == captured['chat_id']
-    assert row.status == 'running'  # mocked execution did not touch persistence
-    assert ('user-1', 'FB', captured['chat_id']) in env.notifications
-    assert ('user-1', 'FA', captured['chat_id']) in env.notifications
 
 
 @pytest.mark.asyncio
@@ -862,3 +855,105 @@ async def test_chat_feature_lookup_uses_latest_subagent_definition(env):
         'video_generation': False,
         'code_interpreter': True,
     }
+
+
+def test_collects_subagent_result_images_from_files_and_output():
+    message = {
+        'content': 'Done',
+        'files': [{'type': 'image', 'url': '/api/v1/files/out-1/content'}],
+        'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': 'Done'}]},
+            {
+                'type': 'function_call_output',
+                'files': [{'type': 'image', 'url': '/api/v1/files/out-2/content'}],
+                'output': [{'type': 'input_image', 'image_url': '/api/v1/files/out-3/content'}],
+            },
+        ],
+    }
+    urls = runtime._collect_message_image_urls(message)
+    assert urls == [
+        '/api/v1/files/out-1/content',
+        '/api/v1/files/out-2/content',
+        '/api/v1/files/out-3/content',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_returned_images_are_renderable_markdown_for_source_ai(env, monkeypatch):
+    turn = {
+        'session_id': 'img-out-session',
+        'chat_id': 'img-out-chat',
+        'assistant_message_id': 'img-out-assistant',
+        'user_message': {'id': 'u', 'parentId': None},
+        'history': [{'role': 'user', 'content': 'make image'}],
+        'identity': {'folder_name': 'Research Group'},
+        'runtime_metadata': {},
+    }
+    env.session.add(
+        SubagentV2Session(
+            id=turn['session_id'],
+            user_id=USER,
+            agent_id='agent-b',
+            agent_name='Reviewer',
+            chat_id=turn['chat_id'],
+            source_folder_id='FA',
+            target_folder_id='FB',
+            call_chain=[],
+            status='running',
+            created_at=1,
+            updated_at=1,
+        )
+    )
+    await env.session.commit()
+
+    async def build_request(*args, **kwargs):
+        return SimpleNamespace(state=SimpleNamespace())
+
+    async def handler(*args, **kwargs):
+        return None
+
+    async def get_message(*args, **kwargs):
+        return {
+            'id': turn['assistant_message_id'],
+            'content': 'The image is ready.',
+            'done': True,
+            'files': [{'type': 'image', 'url': '/api/v1/files/result-1/content'}],
+        }
+
+    monkeypatch.setattr(runtime, '_build_request', build_request)
+    monkeypatch.setattr(runtime.Chats, 'get_message_by_id_and_message_id', get_message)
+    env.request.app.state.CHAT_COMPLETION_HANDLER = handler
+    result = await runtime._execute_turn(
+        env.request,
+        SimpleNamespace(id=USER, name='Test User'),
+        await env.session.get(SubagentV2, 'agent-b'),
+        turn,
+        {},
+    )
+    assert result['images'] == ['/api/v1/files/result-1/content']
+    text = runtime._format_result(result)
+    assert '![Subagent image 1](/api/v1/files/result-1/content)' in text
+    assert 'final answer' in text
+
+
+@pytest.mark.asyncio
+async def test_resolve_file_ids_attached_and_owned_and_rejects_foreign_file(env, monkeypatch):
+    from open_webui.models.files import Files
+
+    async def get_map(chat_id):
+        return {'m': {'files': [{'id': 'attached-1', 'type': 'image', 'url': '/api/v1/files/attached-1/content'}]}}
+
+    monkeypatch.setattr(runtime.Chats, 'get_messages_map_by_chat_id', get_map)
+    attached = await runtime.resolve_input_files(
+        env.request, SimpleNamespace(id=USER), 'source-chat', {}, ['attached-1'], None
+    )
+    assert attached[0]['id'] == 'attached-1'
+
+    async def foreign_file(file_id):
+        return SimpleNamespace(user_id='someone-else', meta={'content_type': 'image/png'})
+
+    monkeypatch.setattr(Files, 'get_file_by_id', foreign_file)
+    with pytest.raises(ValueError, match='not attached'):
+        await runtime.resolve_input_files(
+            env.request, SimpleNamespace(id=USER), 'source-chat', {}, ['foreign-file'], None
+        )

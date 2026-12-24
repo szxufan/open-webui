@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import re
 import time
 import weakref
 from typing import Any
@@ -204,6 +205,214 @@ def prepare_new_chat_user_message(user_message: dict, server_internal: bool = Fa
     if not server_internal:
         meta.pop('internal', None)
     return {**user_message, 'meta': meta}
+
+
+def _entry_url(item: Any) -> str | None:
+    if isinstance(item, str):
+        return item if item.startswith(('http://', 'https://', 'data:image/', '/api/v1/files/')) else None
+    if not isinstance(item, dict):
+        return None
+    url = item.get('url') or item.get('image_url')
+    if isinstance(url, dict):
+        url = url.get('url')
+    return url if isinstance(url, str) and url else None
+
+
+def _is_image_entry(item: Any) -> bool:
+    if isinstance(item, str):
+        return item.startswith('data:image/') or bool(re.search(r'\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$', item, re.I))
+    if not isinstance(item, dict):
+        return False
+    content_type = str(item.get('content_type') or item.get('mime_type') or '')
+    return item.get('type') == 'image' or content_type.startswith('image/') or _is_image_entry(_entry_url(item) or '')
+
+
+def _image_url_from_part(part: Any) -> str | None:
+    if not isinstance(part, dict):
+        return None
+    if part.get('type') in ('image_url', 'input_image', 'image'):
+        return _entry_url(part) or _entry_url(part.get('image_url'))
+    return None
+
+
+def _collect_file_entries(value: Any, result: list[dict]) -> None:
+    if isinstance(value, list):
+        for item in value:
+            _collect_file_entries(item, result)
+    elif isinstance(value, dict):
+        url = _entry_url(value)
+        if url and (value.get('type') or value.get('content_type') or value.get('id')):
+            result.append(value)
+        for key in ('files', 'output', 'images', 'content'):
+            nested = value.get(key)
+            if isinstance(nested, (dict, list)):
+                _collect_file_entries(nested, result)
+
+
+def _collect_message_image_urls(message: dict | None) -> list[str]:  # noqa: C901 - scans message file/output shapes
+    urls: list[str] = []
+
+    def add(url: str | None):
+        if url and url not in urls:
+            urls.append(url)
+
+    def scan(value: Any):
+        if isinstance(value, list):
+            for item in value:
+                scan(item)
+        elif isinstance(value, dict):
+            part_url = _image_url_from_part(value)
+            if part_url:
+                add(part_url)
+            if value.get('type') == 'image':
+                add(_entry_url(value))
+            for key in ('files', 'images', 'output', 'content'):
+                nested = value.get(key)
+                if isinstance(nested, (dict, list)):
+                    scan(nested)
+
+    message = message or {}
+    for item in message.get('files') or []:
+        if _is_image_entry(item):
+            add(_entry_url(item))
+    scan(message.get('images') or [])
+    scan(message.get('output') or [])
+    content = message.get('content')
+    if isinstance(content, list):
+        scan(content)
+    elif isinstance(content, str):
+        for url in re.findall(r'!\[[^\]]*\]\(([^)\s]+)\)', content):
+            add(url)
+    return urls[:16]
+
+
+def _user_content_for_model(text: str, input_files: list[dict] | None) -> str | list[dict]:
+    images = [item for item in (input_files or []) if _is_image_entry(item) and _entry_url(item)]
+    if not images:
+        return text
+    return [
+        {'type': 'text', 'text': text},
+        *[{'type': 'image_url', 'image_url': {'url': _entry_url(item)}} for item in images],
+    ]
+
+
+def _model_history_item(item: dict) -> dict:
+    return {
+        'role': item.get('role'),
+        'content': _user_content_for_model(item.get('content', ''), item.get('files') or [])
+        if item.get('role') == 'user'
+        else item.get('content', ''),
+    }
+
+
+def _image_markdown_section(images: list[str] | None) -> str:
+    if not images:
+        return ''
+    links = '\n'.join(f'![Subagent image {index}]({url})' for index, url in enumerate(images, 1))
+    return (
+        '\n\n---\nThe subagent returned images. Include the Markdown image links below in your final answer '
+        'to the user (they can be rendered directly and clicked to open):\n' + links
+    )
+
+
+async def store_image_url(request: Any, url: str, metadata: dict, user: UserModel) -> str:
+    from open_webui.utils.middleware import store_tool_result_image
+
+    return await store_tool_result_image(request, url, metadata, user)
+
+
+async def resolve_input_files(  # noqa: C901 - resolves attached and user-owned inputs
+    request: Any,
+    user: UserModel,
+    source_chat_id: str,
+    metadata: dict | None,
+    file_ids: list[str] | None,
+    image_urls: list[str] | None,
+) -> list[dict]:
+    from open_webui.models.files import Files
+
+    metadata = metadata or {}
+    messages = await Chats.get_messages_map_by_chat_id(source_chat_id) or {}
+    candidates: list[dict] = []
+    _collect_file_entries(metadata.get('files') or [], candidates)
+    for message in messages.values():
+        _collect_file_entries(message, candidates)
+
+    resolved: list[dict] = []
+    seen: set[str] = set()
+    for file_id in dict.fromkeys(str(item).strip() for item in (file_ids or []) if str(item).strip()):
+        match = next(
+            (
+                item
+                for item in candidates
+                if str(item.get('id') or '') == file_id or file_id in str(_entry_url(item) or '')
+            ),
+            None,
+        )
+        if match is None:
+            file_row = await Files.get_file_by_id(file_id)
+            if file_row and file_row.user_id == user.id:
+                content_type = (file_row.meta or {}).get('content_type') if file_row.meta else None
+                match = {
+                    'id': file_id,
+                    'type': 'image' if str(content_type or '').startswith('image/') else 'file',
+                    'url': f'/api/v1/files/{file_id}/content',
+                    'content_type': content_type,
+                    'name': getattr(file_row, 'filename', None),
+                }
+        if match is None:
+            raise ValueError(f'file_id is not attached to this chat or owned by you: {file_id}')
+        entry = dict(match)
+        url = _entry_url(entry)
+        if not url:
+            raise ValueError(f'file_id has no downloadable URL: {file_id}')
+        if _is_image_entry(entry):
+            url = await store_image_url(
+                request,
+                url,
+                {
+                    'chat_id': source_chat_id,
+                    'message_id': metadata.get('message_id'),
+                    'session_id': metadata.get('session_id'),
+                },
+                user,
+            )
+            entry = {**entry, 'type': 'image', 'url': url}
+        key = f'{entry.get("id")}:{url}'
+        if key not in seen:
+            seen.add(key)
+            resolved.append(entry)
+
+    for raw_url in image_urls or []:
+        url = str(raw_url or '').strip()
+        if not url.startswith(('data:image/', 'http://', 'https://', '/api/v1/files/')):
+            raise ValueError('image_urls entries must be http(s), data:image or /api/v1/files URLs')
+        stored_url = await store_image_url(
+            request,
+            url,
+            {
+                'chat_id': source_chat_id,
+                'message_id': metadata.get('message_id'),
+                'session_id': metadata.get('session_id'),
+            },
+            user,
+        )
+        if stored_url not in seen:
+            seen.add(stored_url)
+            resolved.append({'type': 'image', 'url': stored_url})
+    return resolved
+
+
+async def extract_result_images(request: Any, user: UserModel, chat_id: str, message: dict | None) -> list[str]:
+    urls = _collect_message_image_urls(message)
+    result: list[str] = []
+    for url in urls:
+        stored = await store_image_url(
+            request, url, {'chat_id': chat_id, 'message_id': (message or {}).get('id')}, user
+        )
+        if stored and stored not in result and not (stored.startswith('data:') and len(stored) > 100000):
+            result.append(stored)
+    return result
 
 
 def ensure_identity_system_prompt(messages: list[dict], agent_meta: dict) -> list[dict]:
@@ -428,6 +637,7 @@ async def _create_new_child_ids(
     identity: dict,
     call_chain: list[str],
     runtime_metadata: dict,
+    input_files: list[dict] | None = None,
 ) -> dict:
     chat_id = str(uuid4())
     user_message_id = str(uuid4())
@@ -458,6 +668,8 @@ async def _create_new_child_ids(
             'agent_v2_source_chat_id': source_chat.id,
         },
     }
+    if input_files:
+        user_message['files'] = input_files
     chat = await Chats.insert_new_chat(
         chat_id,
         user.id,
@@ -532,7 +744,8 @@ async def _create_new_child_ids(
         'assistant_message_id': assistant_message_id,
         'user_message': user_message,
         'parent_id': None,
-        'history': [{'role': 'user', 'content': prompt}],
+        'history': [{'role': 'user', 'content': _user_content_for_model(prompt, input_files)}],
+        'input_files': input_files or [],
         'identity': identity,
         'call_chain': call_chain,
         'delegation_id': (chat.meta or {}).get('delegation_id'),
@@ -551,6 +764,7 @@ async def _prepare_continuation(
     runtime_metadata: dict,
     redis=None,
     agent_features: dict | None = None,
+    input_files: list[dict] | None = None,
 ) -> dict:
     from open_webui.runs import has_active_runs
 
@@ -567,9 +781,9 @@ async def _prepare_continuation(
         parent_id = chat.current_message_id
         branch = get_message_list(messages, parent_id) if parent_id else []
         history = [
-            {'role': item['role'], 'content': item.get('content', '')}
+            _model_history_item(item)
             for item in branch
-            if item.get('role') in ('user', 'assistant') and item.get('content')
+            if item.get('role') in ('user', 'assistant') and (item.get('content') or item.get('files'))
         ]
         user_message_id = str(uuid4())
         assistant_message_id = str(uuid4())
@@ -590,6 +804,8 @@ async def _prepare_continuation(
                 'agent_v2_source_chat_id': identity.get('source_chat_id'),
             },
         }
+        if input_files:
+            user_message['files'] = input_files
         assistant_message = {
             'id': assistant_message_id,
             'parentId': user_message_id,
@@ -636,14 +852,15 @@ async def _prepare_continuation(
         'assistant_message_id': assistant_message_id,
         'user_message': user_message,
         'parent_id': parent_id,
-        'history': [*history, {'role': 'user', 'content': task}],
+        'history': [*history, {'role': 'user', 'content': _user_content_for_model(task, input_files)}],
+        'input_files': input_files or [],
         'identity': identity,
         'call_chain': call_chain,
         'runtime_metadata': runtime_metadata,
     }
 
 
-async def _execute_turn(
+async def _execute_turn(  # noqa: C901 - completion, approval and image result handling
     request: Any,
     user: UserModel,
     agent: SubagentV2,
@@ -670,6 +887,9 @@ async def _execute_turn(
         'variables': copy.deepcopy(runtime_metadata.get('variables') or {}),
         'folder_id': agent.folder_id,
     }
+    for file_item in turn.get('input_files') or []:
+        if file_item not in run['files']:
+            run['files'].append(file_item)
     try:
         child_request = await _build_request(request, user.id, internal=True)
         child_request.state.subagent = True
@@ -725,11 +945,13 @@ async def _execute_turn(
             }
 
         summary, error = _summary_from_message(message)
+        result_images = await extract_result_images(request, user, chat_id, message)
         if approval_pending:
             await _update_session_status(turn['session_id'], 'waiting')
             return {
                 'status': 'waiting',
                 'summary': summary,
+                'images': result_images,
                 'error': 'Subagent is waiting for tool approval in its own chat.',
                 'session_id': turn['session_id'],
                 'chat_id': chat_id,
@@ -739,6 +961,7 @@ async def _execute_turn(
         return {
             'status': status,
             'summary': summary,
+            'images': result_images,
             'error': error,
             'session_id': turn['session_id'],
             'chat_id': chat_id,
@@ -764,22 +987,25 @@ async def _execute_turn(
 
 
 def _format_result(result: dict) -> str:
+    image_section = _image_markdown_section(result.get('images'))
+    fallback_text = 'Images generated below.' if result.get('images') else 'Subagent produced no output.'
     if result['status'] == 'waiting':
         return (
             f'Subagent session is waiting for human tool approval. Do not treat this as a final answer '
             f'or retry automatically; ask the user to handle the approval in the subagent chat.\n'
             f'Session ID: {result["session_id"]}\nSubagent chat: {result["chat_id"]}\n'
-            f'{result.get("summary") or ""}'
+            f'{result.get("summary") or ""}{image_section}'
         )
     if result['status'] == 'completed':
         return (
             f'Session ID: {result["session_id"]}\nSubagent chat: {result["chat_id"]}\n\n'
-            f'{result.get("summary") or "Subagent produced no output."}'
+            f'{result.get("summary") or fallback_text}'
+            f'{image_section}'
         )
     partial = f'\nPartial output:\n{result["summary"]}' if result.get('summary') else ''
     return (
         f'Error: {result.get("error") or result["status"]}\n'
-        f'Session ID: {result["session_id"]}\nSubagent chat: {result["chat_id"]}{partial}'
+        f'Session ID: {result["session_id"]}\nSubagent chat: {result["chat_id"]}{partial}{image_section}'
     )
 
 
@@ -796,6 +1022,8 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
     background: bool = False,
     source_message_id: str | None = None,
     metadata: dict | None = None,
+    file_ids: list[str] | None = None,
+    image_urls: list[str] | None = None,
 ) -> str:
     task = (task or '').strip()
     if not task:
@@ -840,6 +1068,11 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
 
     turn = None
     try:
+        input_files = (
+            await resolve_input_files(request, user, source_chat_id, source_runtime, file_ids, image_urls)
+            if (file_ids or image_urls)
+            else []
+        )
         if not session_id:
             prompt = f'{task}\n\n## Context\n{context}' if context.strip() else task
             short_title = ' '.join((title or '').split() or task.split())[:80]
@@ -855,6 +1088,7 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
                 identity,
                 call_chain,
                 source_runtime,
+                input_files=input_files,
             )
         else:
             session = await _get_session(session_id, user_id)
@@ -879,6 +1113,7 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
                 source_runtime,
                 redis=getattr(request.app.state, 'redis', None),
                 agent_features=agent_feature_flags(agent),
+                input_files=input_files,
             )
     except Exception as exc:
         return f'Error: session is busy or could not be prepared: {exc}'
@@ -922,6 +1157,7 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
             report += f'{result["summary"]}\n'
         if result.get('error'):
             report += f'Note: {result["error"]}\n'
+        report += _image_markdown_section(result.get('images'))
         if result['status'] == 'waiting':
             report += (
                 'This is not a final answer. Ask the user to handle tool approval in the subagent chat; '
