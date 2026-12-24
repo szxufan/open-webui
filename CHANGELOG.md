@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.4-beta.1] - 2026-12-24
+
+### Added
+
+- **Upstream merge.** Merged upstream Open WebUI `main` (`v0.14.3` and subsequent `main` commits) while preserving the fork's custom features.
+- **Scoped memory policies, folder avatar generator, and turn-time anchors.** Retained account/folder/chat memory policies, nested folder system prompt stacking, hidden turn-time comments, folder-name and generated-avatar display in folder chats, folder avatar style presets/custom prompts/model selection, and image size support in image generation requests.
+
+### Fixed
+
+- **Custom rendering and tools.** Retained stripping of HTML comments from HTML tokens, newline-optional `<details>`/`<summary>` parsing, default `ask_user` question IDs with exposed tool schema, and complete Pyodide bundle reuse.
+
 ## [0.14.3] - 2026-12-18
 
 ### Added
