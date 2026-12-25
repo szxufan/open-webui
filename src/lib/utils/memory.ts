@@ -1,7 +1,10 @@
 import { isSavedChatId } from '$lib/utils/chatId';
 
-/** Where a chat adds new memories: its own scope, the account, or one folder in its chain. */
-export type MemoryWriteTarget = 'chat' | 'account' | `folder:${string}`;
+/**
+ * Where a chat adds new memories: its own scope, the account, or a folder in its chain.
+ * `folder` is the folder the chat itself is in, resolved per chat; `folder:<id>` names one.
+ */
+export type MemoryWriteTarget = 'chat' | 'account' | 'folder' | `folder:${string}`;
 
 /** What a chat stores. A missing or null value keeps that source at its default. */
 export type MemoryPolicyOverride = {
@@ -29,6 +32,7 @@ export type ResolvedMemoryPolicy = {
 	account: boolean;
 	chat: boolean;
 	folders: { id: string; name: string; enabled: boolean; overridden: boolean }[];
+	/** Always concrete: `folder` has been replaced by the chat's own folder. */
 	write_target: MemoryWriteTarget | null;
 	/** Whether any source is on, so memory is requested for this chat at all. */
 	enabled: boolean;
@@ -52,6 +56,7 @@ const writeTarget = (value: unknown): MemoryWriteTarget | null =>
 	typeof value === 'string' &&
 	(value === 'chat' ||
 		value === 'account' ||
+		value === 'folder' ||
 		(value.startsWith(FOLDER_TARGET_PREFIX) && value.length > FOLDER_TARGET_PREFIX.length))
 		? (value as MemoryWriteTarget)
 		: null;
@@ -149,6 +154,11 @@ export const resolveMemoryPolicy = ({
 	// The write target has to be an enabled source; one that is not falls back to the chat, never to a wider scope.
 	const scope = { account, chat, folderIds };
 	let target = override.write_target ?? defaults.write_target;
+	// `folder` follows the chat: its own folder, the innermost of the chain.
+	if (target === 'folder') {
+		const own = folderSources[folderSources.length - 1];
+		target = own ? folderMemoryTarget(own.id) : null;
+	}
 	if (!usableTarget(target, scope, chatId)) target = 'chat';
 	return {
 		account,

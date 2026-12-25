@@ -286,6 +286,7 @@ async def get_memory_folder_chain(user, folder: FolderModel | None) -> list[Fold
 
 MEMORY_ACCOUNT_TARGET = 'account'
 MEMORY_CHAT_TARGET = 'chat'
+MEMORY_FOLDER_TARGET = 'folder'  # whichever folder the chat itself is in
 FOLDER_TARGET_PREFIX = 'folder:'
 
 
@@ -313,7 +314,8 @@ def normalize_memory_policy(raw) -> dict:
         and len(write_target) > len(FOLDER_TARGET_PREFIX)
     )
     valid_target = isinstance(write_target, str) and (
-        write_target in {MEMORY_ACCOUNT_TARGET, MEMORY_CHAT_TARGET} or is_folder_target
+        write_target in {MEMORY_ACCOUNT_TARGET, MEMORY_CHAT_TARGET, MEMORY_FOLDER_TARGET}
+        or is_folder_target
     )
     return {
         'account': _optional_bool(raw.get('account')),
@@ -402,12 +404,13 @@ async def resolve_memory_policy(user, metadata: dict | None) -> MemoryPolicy:
     """The memory sources for the chat making this request.
 
     Saved chats use the policy stored on them; temporary chats may send one. Either way every folder source must be in
-    the chat's own folder chain, and the write target must be an enabled source.
+    the chat's own folder chain, and the write target must be an enabled source. ``folder`` means the chat's own folder.
     """
     metadata = metadata or {}
     chat_id = metadata.get('chat_id')
     defaults = await user_memory_defaults(user)
-    chain = await get_memory_folder_chain(user, await get_memory_folder(user, metadata))
+    own_folder = await get_memory_folder(user, metadata)
+    chain = await get_memory_folder_chain(user, own_folder)
 
     stored = None
     if is_saved_chat_id(chat_id):
@@ -439,6 +442,8 @@ async def resolve_memory_policy(user, metadata: dict | None) -> MemoryPolicy:
         return target is not None and policy.allows(target)
 
     write_target = override['write_target'] or defaults['write_target']
+    if write_target == MEMORY_FOLDER_TARGET:
+        write_target = folder_memory_target(own_folder.id) if own_folder else None
     if not usable(write_target):
         write_target = MEMORY_CHAT_TARGET
     policy.write_target = write_target if usable(write_target) else None

@@ -4,7 +4,10 @@ import {
 	memoryDefaults,
 	normalizeMemoryPolicyOverride,
 	resolveMemoryPolicy,
-	withMemoryOverride
+	withMemoryOverride,
+	type MemoryDefaults,
+	type MemoryFolderSource,
+	type MemoryPolicyOverride
 } from './memory';
 
 const CHAT = '11111111-1111-4111-8111-111111111111';
@@ -36,6 +39,14 @@ describe('memoryDefaults', () => {
 			account: true,
 			chat: true,
 			write_target: 'account'
+		});
+	});
+
+	it('keeps the folder target, which each chat resolves to its own folder', () => {
+		expect(memoryDefaults({ memory_policy: { write_target: 'folder' } })).toEqual({
+			account: false,
+			chat: true,
+			write_target: 'folder'
 		});
 	});
 });
@@ -192,6 +203,35 @@ describe('resolveMemoryPolicy', () => {
 				chatId: CHAT
 			}).write_target
 		).toBe('folder:child');
+	});
+
+	it('resolves "folder" to the folder the chat itself is in', () => {
+		const folderDefaults: MemoryDefaults = { ...defaults, write_target: 'folder' };
+		const writeTarget = (
+			folderSources: MemoryFolderSource[],
+			overrides: MemoryPolicyOverride = {},
+			chatId: string | null = CHAT
+		) =>
+			resolveMemoryPolicy({ defaults: folderDefaults, folderSources, overrides, chatId })
+				.write_target;
+
+		// The chat's own folder is on, so that is the target.
+		expect(writeTarget(chain)).toBe('folder:child');
+
+		// Its own folder is off: it falls back to the chat, not to a parent that happens to be on.
+		expect(writeTarget(buildMemoryFolderChain(folders, 'parent'))).toBe('chat');
+		expect(writeTarget(chain, { folders: { child: false, parent: true } })).toBe('chat');
+		expect(
+			writeTarget(buildMemoryFolderChain(folders, 'parent'), { folders: { parent: true } })
+		).toBe('folder:parent');
+
+		// A chat outside every folder writes to itself.
+		expect(writeTarget([])).toBe('chat');
+
+		// A chat that names another folder in its chain still gets that one.
+		expect(writeTarget(chain, { folders: { parent: true }, write_target: 'folder:parent' })).toBe(
+			'folder:parent'
+		);
 	});
 
 	it('never adds memory when the chat source is off and no other target is usable', () => {

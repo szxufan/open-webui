@@ -204,6 +204,46 @@ async def test_the_write_target_must_be_an_enabled_source(world):
 
 
 @pytest.mark.asyncio
+async def test_the_folder_target_is_the_folder_the_chat_itself_is_in(world):
+    nested_world(world)
+    base = {'chat_id': SAVED_CHAT}
+    to_folder = user({'write_target': 'folder'})
+
+    # The chat's own folder is off, so the target falls back to the chat, not to the parent that is on.
+    policy = await resolve_memory_policy(to_folder, base)
+    assert policy.write_target == 'chat'
+    assert policy.write_scope() == (None, SAVED_CHAT)
+
+    # With its own folder on, that is where memories go.
+    policy = await resolve_memory_policy(to_folder, {**base, 'memory_policy': {'folders': {'child': True}}})
+    assert policy.write_target == 'folder:child'
+    assert policy.write_scope() == ('child', None)
+
+    # A chat outside every folder, or in one it cannot read, writes to itself.
+    world['chat_folder'] = None
+    assert (await resolve_memory_policy(to_folder, base)).write_target == 'chat'
+    world['chat_folder'] = 'child'
+    world['unreadable'] = {'child'}
+    assert (await resolve_memory_policy(to_folder, base)).write_target == 'chat'
+
+    # A temporary chat names its folder.
+    temporary = await resolve_memory_policy(
+        to_folder, {'folder_id': 'parent', 'memory_policy': {'write_target': 'folder'}}
+    )
+    assert temporary.write_target == 'folder:parent'
+    assert temporary.write_scope() == ('parent', None)
+
+    # An administrator's default works the same way.
+    world['unreadable'] = set()
+    world['admin_defaults'] = {'memory_policy': {'write_target': 'folder'}}
+    world['stored_policy'] = {'folders': {'child': True}}
+    inherited = await resolve_memory_policy(user(), base)
+    assert inherited.write_target == 'folder:child'
+
+    assert memory_utils.normalize_memory_policy({'write_target': 'folder'})['write_target'] == 'folder'
+
+
+@pytest.mark.asyncio
 async def test_user_defaults_fill_in_from_the_administrator_defaults(world):
     world['admin_defaults'] = {'memory_policy': {'account': True, 'chat': False, 'write_target': 'account'}}
 
