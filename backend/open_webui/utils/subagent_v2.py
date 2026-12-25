@@ -209,13 +209,52 @@ def prepare_new_chat_user_message(user_message: dict, server_internal: bool = Fa
 
 def _entry_url(item: Any) -> str | None:
     if isinstance(item, str):
-        return item if item.startswith(('http://', 'https://', 'data:image/', '/api/v1/files/')) else None
+        value = item.strip()
+        if value.startswith(('http://', 'https://', 'data:image/', '/api/v1/files/')) or re.fullmatch(
+            r'[A-Za-z0-9_-]{8,}', value
+        ):
+            return value
+        return None
     if not isinstance(item, dict):
         return None
     url = item.get('url') or item.get('image_url')
     if isinstance(url, dict):
         url = url.get('url')
     return url if isinstance(url, str) and url else None
+
+
+def _file_id_from_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    match = re.search(r'/api/v1/files/([^/?#]+)(?:/content)?', url)
+    return match.group(1) if match else None
+
+
+def _to_display_file_entry(item: dict) -> dict:
+    """Format files for UserMessage.svelte: plain file ID + content_type, or http(s)/data URL."""
+    entry = dict(item)
+    url = _entry_url(entry) or ''
+    file_id = _file_id_from_url(url)
+    content_type = entry.get('content_type') or entry.get('mime_type')
+    if not content_type and isinstance(entry.get('meta'), dict):
+        content_type = entry['meta'].get('content_type')
+    if _is_image_entry(entry) and not content_type:
+        content_type = 'image/png'
+    entry['content_type'] = content_type
+    if file_id:
+        entry['id'] = entry.get('id') or file_id
+        entry['url'] = file_id
+    elif url:
+        entry['url'] = url
+    return entry
+
+
+def _download_url_for_entry(entry: dict) -> str:
+    url = _entry_url(entry) or ''
+    if url.startswith(('http://', 'https://', 'data:', '/api/v1/files/')):
+        return url
+    file_id = entry.get('id') or url
+    return f'/api/v1/files/{file_id}/content'
 
 
 def _is_image_entry(item: Any) -> bool:
@@ -293,24 +332,23 @@ def image_url_hint(input_files: list[dict] | None) -> str:
         dict.fromkeys(
             url
             for item in (input_files or [])
-            if _is_image_entry(item) and (url := _entry_url(item)) and not url.startswith('data:')
+            if _is_image_entry(item) and (url := _download_url_for_entry(item)) and not url.startswith('data:')
         )
     )
     if not urls:
         return ''
-    return (
-        '\n\nAttached image URLs (pass these to image-editing tools such as image_urls when editing):\n'
-        + '\n'.join(f'- {url}' for url in urls)
+    return '\n\nAttached image URLs (pass these to image-editing tools such as image_urls when editing):\n' + '\n'.join(
+        f'- {url}' for url in urls
     )
 
 
 def _user_content_for_model(text: Any, input_files: list[dict] | None) -> str | list[dict]:
-    images = [item for item in (input_files or []) if _is_image_entry(item) and _entry_url(item)]
-    if not images:
+    images = [item for item in (input_files or []) if _is_image_entry(item)]
+    urls = [_download_url_for_entry(item) for item in images if _download_url_for_entry(item)]
+    if not urls:
         return text
     if not isinstance(text, str):
         text = get_content_from_message({'content': text}) or ''
-    urls = [_entry_url(item) for item in images if _entry_url(item)]
     return [
         {'type': 'text', 'text': text + image_url_hint(images)},
         *[{'type': 'image_url', 'image_url': {'url': url}} for url in urls],
@@ -381,7 +419,7 @@ async def resolve_input_files(  # noqa: C901 - resolves attached and user-owned 
                 match = {
                     'id': file_id,
                     'type': 'image' if str(content_type or '').startswith('image/') else 'file',
-                    'url': f'/api/v1/files/{file_id}/content',
+                    'url': file_id,
                     'content_type': content_type,
                     'name': getattr(file_row, 'filename', None),
                 }
@@ -402,8 +440,10 @@ async def resolve_input_files(  # noqa: C901 - resolves attached and user-owned 
                 },
                 user,
             )
-            entry = {**entry, 'type': 'image', 'url': url}
-        key = f'{entry.get("id")}:{url}'
+            entry = _to_display_file_entry({**entry, 'type': 'image', 'url': url})
+        else:
+            entry = _to_display_file_entry(entry)
+        key = f'{entry.get("id")}:{entry.get("url")}'
         if key not in seen:
             seen.add(key)
             resolved.append(entry)
@@ -422,9 +462,11 @@ async def resolve_input_files(  # noqa: C901 - resolves attached and user-owned 
             },
             user,
         )
-        if stored_url not in seen:
-            seen.add(stored_url)
-            resolved.append({'type': 'image', 'url': stored_url})
+        display_entry = _to_display_file_entry({'type': 'image', 'url': stored_url})
+        key = f'{display_entry.get("id")}:{display_entry.get("url")}'
+        if key not in seen:
+            seen.add(key)
+            resolved.append(display_entry)
     return resolved
 
 
@@ -695,7 +737,7 @@ async def _create_new_child_ids(
         },
     }
     if input_files:
-        user_message['files'] = input_files
+        user_message['files'] = [_to_display_file_entry(item) for item in input_files]
     chat = await Chats.insert_new_chat(
         chat_id,
         user.id,
@@ -831,7 +873,7 @@ async def _prepare_continuation(
             },
         }
         if input_files:
-            user_message['files'] = input_files
+            user_message['files'] = [_to_display_file_entry(item) for item in input_files]
         assistant_message = {
             'id': assistant_message_id,
             'parentId': user_message_id,

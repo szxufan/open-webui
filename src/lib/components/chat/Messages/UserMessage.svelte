@@ -128,6 +128,14 @@
 			}
 		}
 	}
+	const messageImageUrl = (file) => {
+		const url = String(file?.url || '');
+		if (url.startsWith('data:') || url.startsWith('http')) return url;
+		const fileMatch = url.match(/\/api\/v1\/files\/([^/?#]+)/);
+		if (fileMatch) return `${WEBUI_API_BASE_URL}/files/${fileMatch[1]}/content`;
+		return `${WEBUI_API_BASE_URL}/files/${url}${file?.content_type ? '/content' : ''}`;
+	};
+
 	const copyToClipboard = async (text) => {
 		const res = await _copyToClipboard(text);
 		if (res) {
@@ -245,10 +253,7 @@
 				{#if message.files}
 					<div class="mb-1 w-full flex flex-col justify-end overflow-x-auto gap-1 flex-wrap">
 						{#each message.files as file}
-							{@const fileUrl =
-								file.url?.startsWith('data') || file.url?.startsWith('http')
-									? file.url
-									: `${WEBUI_API_BASE_URL}/files/${file.url}${file?.content_type ? '/content' : ''}`}
+							{@const fileUrl = messageImageUrl(file)}
 							<div class={chatBubble ? (isOwn ? 'self-end' : 'self-start') : ''}>
 								{#if file.type === 'image' || isRasterImageContentType(file?.content_type)}
 									<Image
@@ -287,10 +292,7 @@
 						<div class="flex items-center flex-wrap gap-2 -mx-2 mb-1">
 							{#each editedFiles as file, fileIdx}
 								{#if file.type === 'image' || isRasterImageContentType(file?.content_type)}
-									{@const fileUrl =
-										file.url?.startsWith('data') || file.url?.startsWith('http')
-											? file.url
-											: `${WEBUI_API_BASE_URL}/files/${file.url}${file?.content_type ? '/content' : ''}`}
+									{@const fileUrl = messageImageUrl(file)}
 									<div class=" relative group">
 										<div class="relative flex items-center">
 											<Image

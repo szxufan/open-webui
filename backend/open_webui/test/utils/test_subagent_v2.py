@@ -245,7 +245,16 @@ async def test_new_session_is_saved_with_source_identity_and_target_folder(env, 
     user_message = captured['form'].chat['history']['messages'][
         next(iter(captured['form'].chat['history']['messages']))
     ]
-    assert user_message['files'][0]['url'] == '/api/v1/files/source-img/content'
+    stored_file = user_message['files'][0]
+    assert stored_file['url'] == 'source-img'
+    assert stored_file['content_type'] == 'image/png'
+    file_url = (
+        stored_file['url']
+        if stored_file['url'].startswith(('data', 'http'))
+        else f'https://webui.test/api/v1/files/{stored_file["url"]}'
+        + ('/content' if stored_file.get('content_type') else '')
+    )
+    assert file_url == 'https://webui.test/api/v1/files/source-img/content'
     assert user_message['meta']['agent_v2_identity']['folder_name'] == 'Research Group'
     assert user_message['meta']['agent_v2_identity']['icon'] == '🧭'
     assert captured['meta']['agent_v2']['source_folder_id'] == 'FA'
@@ -1050,3 +1059,28 @@ def test_build_source_identity_prefers_assistant_avatar_and_falls_back_to_icon()
         runtime.build_source_identity(folder, source_chat)['profile_image_url']
         == 'https://example.com/folder-icon.png'
     )
+
+
+def test_display_and_model_file_urls_match_frontend_rules():
+    for raw_url in (
+        '/api/v1/files/file-12345678/content',
+        '/api/v1/files/file-12345678',
+        'https://cdn.example.com/a.png',
+    ):
+        entry = runtime._to_display_file_entry({'type': 'image', 'url': raw_url})
+        assert entry['content_type']
+        file_url = (
+            entry['url']
+            if entry['url'].startswith(('data', 'http'))
+            else f'https://host.test/api/v1/files/{entry["url"]}' + ('/content' if entry.get('content_type') else '')
+        )
+        assert '/files//api/' not in file_url
+        model_url = runtime._download_url_for_entry(entry)
+        assert model_url.endswith('/content') or model_url.startswith('https://cdn.example.com/')
+
+    # Plain file ID stored on a normal user attachment is also expanded for the model.
+    plain_id = runtime._to_display_file_entry(
+        {'type': 'image', 'url': 'plain-file-id-1234', 'content_type': 'image/webp'}
+    )
+    assert plain_id['url'] == 'plain-file-id-1234'
+    assert runtime._download_url_for_entry(plain_id) == '/api/v1/files/plain-file-id-1234/content'
