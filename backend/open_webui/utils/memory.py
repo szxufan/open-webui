@@ -959,44 +959,71 @@ async def review_memory_after_turn(
     config = await Config.get_many(
         'memories.enable',
         'memories.background_review.enable',
-        'memories.review_interval_turns',
         'user.permissions',
     )
     if not config.get('memories.enable') or not config.get('memories.background_review.enable'):
-        return
-
-    try:
-        interval = max(1, int(config.get('memories.review_interval_turns', 10)))
-    except Exception:
-        interval = 10
-
-    user_turns = len([message for message in messages if message.get('role') == 'user'])
-    if user_turns == 0 or user_turns % interval != 0:
         return
 
     # features is client-supplied; re-check the permission the memory routes enforce.
     if user.role != 'admin' and not await has_permission(user.id, 'features.memories', config.get('user.permissions')):
         return
 
-    task = asyncio.create_task(
-        _review_memory(
-            request=request,
-            user=user,
-            model=model,
-            metadata=metadata,
-            form_data=form_data,
-            assistant_message=assistant_message,
-            messages=messages,
-        )
+    # Cursor: the id of the last message a review covered. Only turns past the cursor are worth
+    # reviewing again; the cursor advances after a review (successful or empty) but not on failure.
+    chat_id = metadata.get('chat_id')
+    cursor_id = None
+    if is_saved_chat_id(chat_id):
+        chat = await Chats.get_chat_by_id(chat_id)
+        cursor_id = ((chat.chat or {}).get('memory_review') or {}).get('last_message_id') if chat else None
+
+    last_message_id = next(
+        (message.get('id') for message in reversed(messages) if message.get('id')), None
+    )
+    if last_message_id is not None and last_message_id == cursor_id:
+        return  # nothing new since the last review (e.g. a regenerate of the same turn)
+
+    _schedule_memory_review(
+        chat_id,
+        request=request,
+        user=user,
+        model=model,
+        metadata=metadata,
+        form_data=form_data,
+        assistant_message=assistant_message,
+        messages=messages,
+        cursor_message_id=last_message_id,
     )
 
-    def log_failure(done_task):
-        try:
-            done_task.result()
-        except Exception as e:
-            log.debug('Memory review failed: %s', e)
 
-    task.add_done_callback(log_failure)
+# One drain loop per chat: a single review runs at a time and newer turns only replace the
+# pending slot, so a burst of turns collapses into one follow-up review of the latest state.
+_memory_review_state: dict[str, dict] = {}
+
+
+def _schedule_memory_review(chat_id, **review_kwargs) -> None:
+    state = _memory_review_state.setdefault(chat_id, {'running': False, 'pending': None})
+    state['pending'] = review_kwargs
+    if state['running']:
+        return
+    state['running'] = True
+
+    async def drain():
+        try:
+            while True:
+                kwargs = state['pending']
+                state['pending'] = None
+                if kwargs is None:
+                    break
+                try:
+                    await _review_memory(**kwargs)
+                except Exception as e:
+                    log.debug('Memory review failed: %s', e)
+        finally:
+            state['running'] = False
+            if state['pending'] is None:
+                _memory_review_state.pop(chat_id, None)
+
+    asyncio.create_task(drain())
 
 
 def _shorten(text: str) -> str:
@@ -1034,6 +1061,7 @@ async def _review_memory(
     form_data: dict,
     assistant_message: dict,
     messages: list[dict],
+    cursor_message_id: str | None = None,
 ) -> None:
     # A review may outlive its chat. Do not generate or write memories for a deleted chat.
     if not await _review_memory_chat_exists(metadata):
@@ -1077,6 +1105,14 @@ async def _review_memory(
             UpdateMemoriesForm(operations=operations, source='background_review'),
             user,
             metadata=metadata,
+        )
+
+    # Advance the cursor only after the review finished (with or without operations), so a failed
+    # review leaves the segment to be picked up by the next turn.
+    chat_id = metadata.get('chat_id')
+    if cursor_message_id and is_saved_chat_id(chat_id) and await _review_memory_chat_exists(metadata):
+        await Chats.update_chat_by_id(
+            chat_id, {'memory_review': {'last_message_id': cursor_message_id}}, touch=False
         )
 
 
