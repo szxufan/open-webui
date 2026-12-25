@@ -112,6 +112,8 @@ async def compact_messages(
     if not split.compacted:
         return [*split.system_messages, *split.messages], split.summary, []
 
+    from open_webui.tools.builtin_i18n import resolve_tool_language
+
     new_summary = await _generate_summary(
         request,
         form_data,
@@ -123,6 +125,7 @@ async def compact_messages(
         split.summary,
         (await _load_config())['prompt_template'],
         bypass_system_prompt,
+        language=resolve_tool_language(extra_params={'__user__': user}, metadata=metadata),
     )
 
     chat_id = metadata.get('chat_id')
@@ -465,6 +468,7 @@ async def _generate_summary(
     summary: str | None,
     summary_prompt_template: str,
     bypass_system_prompt: bool = False,
+    language: str | None = None,
 ) -> str:
     from open_webui.utils.chat import generate_chat_completion
     from open_webui.utils.models import add_tether_model
@@ -480,7 +484,12 @@ async def _generate_summary(
     if compaction_model_id not in models:
         raise ValueError('No available model for context compaction')
 
-    summary_prompt_template = summary_prompt_template.strip() or DEFAULT_CONTEXT_COMPACTION_PROMPT
+    from open_webui.utils.prompt_i18n import get_default_template, pick_text, prompt_locale
+
+    lang_locale = prompt_locale(language, user=user)
+    summary_prompt_template = get_default_template(
+        'context_compaction', DEFAULT_CONTEXT_COMPACTION_PROMPT, summary_prompt_template, language=language, user=user
+    )
     summary_prompt_template = await prompt_template(summary_prompt_template, user)
     boundary_prefix = _message_prefix(messages[0])
     has_unique_prefix = (
@@ -532,12 +541,18 @@ async def _generate_summary(
             prompt_variables_template(
                 summary_prompt_template,
                 {
-                    '{{COMPACTED_MESSAGES}}': (
-                        'Every non-system message above before (excluding) the message beginning with '
-                        f'"{boundary_prefix}".'
+                    '{{COMPACTED_MESSAGES}}': pick_text(
+                        f'上方位于（但不包含）以「{boundary_prefix}」开头的消息之前的所有非系统消息。',
+                        f'上方位於（但不包含）以「{boundary_prefix}」開頭的訊息之前的所有非系統訊息。',
+                        f'Every non-system message above before (excluding) the message beginning '
+                        f'with "{boundary_prefix}".',
+                        language=lang_locale,
                     ),
-                    '{{RECENT_MESSAGES}}': (
-                        f'The message above beginning with "{boundary_prefix}" and every message after it.'
+                    '{{RECENT_MESSAGES}}': pick_text(
+                        f'上方以「{boundary_prefix}」开头的那条消息及其后的所有消息。',
+                        f'上方以「{boundary_prefix}」開頭的那則訊息及其後的所有訊息。',
+                        f'The message above beginning with "{boundary_prefix}" and every message after it.',
+                        language=lang_locale,
                     ),
                 },
             )

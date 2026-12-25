@@ -17,8 +17,10 @@ from open_webui.models.folders import Folders
 from open_webui.models.subagent_v2 import SubagentV2, SubagentV2Session, SubagentV2SessionModel
 from open_webui.models.users import UserModel
 from open_webui.runs import create_run
+from open_webui.tools.builtin_i18n import resolve_tool_language
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_content_from_message, get_message_list
+from open_webui.utils.prompt_i18n import pick_text
 from sqlalchemy import and_, or_, select
 from sqlalchemy import false as _sa_false
 from sqlalchemy import update as sql_update
@@ -168,16 +170,40 @@ def _icon_url(icon: str | None) -> str | None:
     return None
 
 
-def _identity_prompt(identity: dict) -> str:
+def _identity_prompt(identity: dict, language: str | None = None) -> str:
+    from open_webui.utils.prompt_i18n import pick_text
+
+    body = pick_text(
+        '你正在与另一个 AI 智能体对话，而不是与人类用户对话。\n- 来源智能体分组名称：',
+        '你正在與另一個 AI 智能體對話，而不是與人類使用者對話。\n- 來源智慧代理分組名稱：',
+        'You are talking to another AI agent, not to a human user.\n- Source agent group (Folder) name: ',
+        language=language,
+    )
+    labels = pick_text(
+        ('\n- 来源智能体分组 ID：', '\n- 来源 AI 对话 ID：', '\n- 来源 AI 模型：'),
+        ('\n- 來源智慧代理分組 ID：', '\n- 來源 AI 對話 ID：', '\n- 來源 AI 模型：'),
+        (
+            '\n- Source agent group (Folder) ID: ',
+            '\n- Source AI chat ID: ',
+            '\n- Source AI model: ',
+        ),
+        language=language,
+    )
+    footer = pick_text(
+        '把本会话中的消息视为来自该 AI。如果之后有人类用户在此发言，该用户是代表来源 AI 发言的；不要把本会话重新理解为一个新的、面向人类用户的任务。',
+        '把本工作階段中的訊息視為來自該 AI。如果之後有人類使用者在此發言，該使用者是代表來源 AI 發言的；不要把本工作階段重新理解為一個新的、面向人類使用者的任務。',
+        'Treat messages in this session as coming from that AI. If a human user later writes here, '
+        'that user is speaking on behalf of the source AI; do not reinterpret the session as a new human-user task.',
+        language=language,
+    )
+    folder_id_label, chat_id_label, model_label = labels
     return (
         f'{SOURCE_IDENTITY_MARKER}\n'
-        'You are talking to another AI agent, not to a human user.\n'
-        f'- Source agent group (Folder) name: {identity.get("folder_name", "")}\n'
-        f'- Source agent group (Folder) ID: {identity.get("folder_id", "")}\n'
-        f'- Source AI chat ID: {identity.get("source_chat_id", "")}\n'
-        f'- Source AI model: {identity.get("model_name") or identity.get("model_id") or ""}\n'
-        'Treat messages in this session as coming from that AI. If a human user later writes here, '
-        'that user is speaking on behalf of the source AI; do not reinterpret the session as a new human-user task.'
+        f'{body}{identity.get("folder_name", "")}'
+        f'{folder_id_label}{identity.get("folder_id", "")}'
+        f'{chat_id_label}{identity.get("source_chat_id", "")}'
+        f'{model_label}{identity.get("model_name") or identity.get("model_id") or ""}\n'
+        f'{footer}'
     )
 
 
@@ -364,14 +390,20 @@ def _model_history_item(item: dict) -> dict:
     }
 
 
-def _image_markdown_section(images: list[str] | None) -> str:
+def _image_markdown_section(images: list[str] | None, language: str | None = None) -> str:
+    from open_webui.utils.prompt_i18n import pick_text
+
     if not images:
         return ''
     links = '\n'.join(f'![Subagent image {index}]({url})' for index, url in enumerate(images, 1))
-    return (
+    hint = pick_text(
+        '\n\n---\n子代理返回了图片。请把下面的 Markdown 图片链接包含在你给用户的最终回复中（可直接渲染、可点击打开）：\n',
+        '\n\n---\n子代理回傳了圖片。請把下面的 Markdown 圖片連結包含在你給使用者的最終回覆中（可直接渲染、可點擊開啟）：\n',
         '\n\n---\nThe subagent returned images. Include the Markdown image links below in your final answer '
-        'to the user (they can be rendered directly and clicked to open):\n' + links
+        'to the user (they can be rendered directly and clicked to open):\n',
+        language=language,
     )
+    return hint + links
 
 
 async def store_image_url(request: Any, url: str, metadata: dict, user: UserModel) -> str:
@@ -482,7 +514,7 @@ async def extract_result_images(request: Any, user: UserModel, chat_id: str, mes
     return result
 
 
-def ensure_identity_system_prompt(messages: list[dict], agent_meta: dict) -> list[dict]:
+def ensure_identity_system_prompt(messages: list[dict], agent_meta: dict, language: str | None = None) -> list[dict]:
     identity = (agent_meta or {}).get('source_identity')
     if not identity:
         return messages
@@ -494,7 +526,9 @@ def ensure_identity_system_prompt(messages: list[dict], agent_meta: dict) -> lis
 
     from open_webui.utils.misc import add_or_update_system_message
 
-    return add_or_update_system_message(_identity_prompt(identity), copy.deepcopy(messages), append=True)
+    return add_or_update_system_message(
+        _identity_prompt(identity, language=language), copy.deepcopy(messages), append=True
+    )
 
 
 def build_source_identity(folder: Any, source_chat: Any, source_model_id: str | None = None) -> dict:
@@ -747,7 +781,11 @@ async def _create_new_child_ids(
                 'id': chat_id,
                 'title': title[:80],
                 'models': [agent.model_id],
-                'params': {'system': _identity_prompt(identity)},
+                'params': {
+                    'system': _identity_prompt(
+                        identity, language=resolve_tool_language(extra_params={'__user__': user})
+                    )
+                },
                 'history': {
                     'currentId': assistant_message_id,
                     'messages': {
@@ -965,7 +1003,11 @@ async def _execute_turn(  # noqa: C901 - completion, approval and image result h
         child_request.state.chat_context = run['chat_context']
         form_data = {
             'model': model_id,
-            'params': {'system': _identity_prompt(turn['identity'])},
+            'params': {
+                'system': _identity_prompt(
+                    turn['identity'], language=resolve_tool_language(extra_params={'__user__': user})
+                )
+            },
             'messages': turn['history'],
             'stream': True,
             'chat_id': chat_id,
@@ -1054,27 +1096,39 @@ async def _execute_turn(  # noqa: C901 - completion, approval and image result h
         }
 
 
-def _format_result(result: dict) -> str:
-    image_section = _image_markdown_section(result.get('images'))
-    fallback_text = 'Images generated below.' if result.get('images') else 'Subagent produced no output.'
-    if result['status'] == 'waiting':
-        return (
-            f'Subagent session is waiting for human tool approval. Do not treat this as a final answer '
-            f'or retry automatically; ask the user to handle the approval in the subagent chat.\n'
-            f'Session ID: {result["session_id"]}\nSubagent chat: {result["chat_id"]}\n'
-            f'{result.get("summary") or ""}{image_section}'
+def _format_result(result: dict, language: str | None = None) -> str:
+    from open_webui.utils.prompt_i18n import pick_text
+
+    image_section = _image_markdown_section(result.get('images'), language=language)
+    fallback_text = (
+        pick_text('图片已生成如下。', '圖片已產生如下。', 'Images generated below.', language=language)
+        if result.get('images')
+        else pick_text(
+            '子代理未产生任何输出。', '子代理未產生任何輸出。', 'Subagent produced no output.', language=language
         )
-    if result['status'] == 'completed':
-        return (
-            f'Session ID: {result["session_id"]}\nSubagent chat: {result["chat_id"]}\n\n'
-            f'{result.get("summary") or fallback_text}'
-            f'{image_section}'
-        )
-    partial = f'\nPartial output:\n{result["summary"]}' if result.get('summary') else ''
-    return (
-        f'Error: {result.get("error") or result["status"]}\n'
-        f'Session ID: {result["session_id"]}\nSubagent chat: {result["chat_id"]}{partial}{image_section}'
     )
+    id_lines = (
+        f'{pick_text("会话 ID", "工作階段 ID", "Session ID", language=language)}: {result["session_id"]}\n'
+        f'{pick_text("子代理对话", "子代理對話", "Subagent chat", language=language)}: {result["chat_id"]}'
+    )
+    if result['status'] == 'waiting':
+        waiting_hint = pick_text(
+            '子代理会话正在等待人工工具审批。不要把它当作最终答复，也不要自动重试；请让用户在子代理对话中处理审批。\n',
+            '子代理工作階段正在等待人工工具審批。不要把它當作最終答覆，也不要自動重試；請讓使用者在子代理對話中處理審批。\n',
+            'Subagent session is waiting for human tool approval. Do not treat this as a final answer '
+            'or retry automatically; ask the user to handle the approval in the subagent chat.\n',
+            language=language,
+        )
+        return f'{waiting_hint}{id_lines}\n{result.get("summary") or ""}{image_section}'
+    if result['status'] == 'completed':
+        return f'{id_lines}\n\n{result.get("summary") or fallback_text}{image_section}'
+    partial = (
+        f'\n{pick_text("部分输出：", "部分輸出：", "Partial output:", language=language)}\n{result["summary"]}'
+        if result.get('summary')
+        else ''
+    )
+    err_label = pick_text('错误', '錯誤', 'Error', language=language)
+    return f'{err_label}: {result.get("error") or result["status"]}\n{id_lines}{partial}{image_section}'
 
 
 async def communicate(  # noqa: C901 - validation, new/continue and background orchestration
@@ -1142,7 +1196,10 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
             else []
         )
         if not session_id:
-            prompt = f'{task}\n\n## Context\n{context}' if context.strip() else task
+            context_heading = pick_text(
+                '## 上下文', '## 上下文', '## Context', language=resolve_tool_language(extra_params={'__user__': user})
+            )
+            prompt = f'{task}\n\n{context_heading}\n{context}' if context.strip() else task
             short_title = ' '.join((title or '').split() or task.split())[:80]
             turn = await _create_new_child_ids(
                 request,
@@ -1215,21 +1272,31 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
                 'session_id': turn['session_id'],
                 'chat_id': turn['chat_id'],
             }
-        header = 'SUBAGENT V2 APPROVAL REQUIRED' if result['status'] == 'waiting' else 'SUBAGENT V2 COMPLETE'
+        comm_lang = resolve_tool_language(extra_params={'__user__': user})
+        header = (
+            pick_text('子代理 V2 待审批', '子代理 V2 待審批', 'SUBAGENT V2 APPROVAL REQUIRED', language=comm_lang)
+            if result['status'] == 'waiting'
+            else pick_text('子代理 V2 已完成', '子代理 V2 已完成', 'SUBAGENT V2 COMPLETE', language=comm_lang)
+        )
         report = (
             f'[{header} - {agent.name}]\n'
-            f'Session ID: {result["session_id"]}\nSubagent chat: {result["chat_id"]}\n'
-            f'Status: {result["status"]}\n\n'
+            f'{pick_text("会话 ID", "工作階段 ID", "Session ID", language=comm_lang)}: {result["session_id"]}\n'
+            f'{pick_text("子代理对话", "子代理對話", "Subagent chat", language=comm_lang)}: {result["chat_id"]}\n'
+            f'{pick_text("状态", "狀態", "Status", language=comm_lang)}: {result["status"]}\n\n'
         )
         if result.get('summary'):
             report += f'{result["summary"]}\n'
         if result.get('error'):
-            report += f'Note: {result["error"]}\n'
-        report += _image_markdown_section(result.get('images'))
+            note_label = pick_text('注意', '注意', 'Note', language=comm_lang)
+            report += f'{note_label}: {result["error"]}\n'
+        report += _image_markdown_section(result.get('images'), language=comm_lang)
         if result['status'] == 'waiting':
-            report += (
+            report += pick_text(
+                '这不是最终答复。请让用户在子代理对话中处理工具审批；不要自动重试，也不要把任务报告为已完成。\n',
+                '這不是最終答覆。請讓使用者在子代理對話中處理工具審批；不要自動重試，也不要把任務回報為已完成。\n',
                 'This is not a final answer. Ask the user to handle tool approval in the subagent chat; '
-                'do not retry automatically or report the task as finished.\n'
+                'do not retry automatically or report the task as finished.\n',
+                language=comm_lang,
             )
         await insert_internal_message(
             request,
@@ -1261,7 +1328,12 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
                     'status': 'dispatched',
                     'session_id': turn['session_id'],
                     'subagent_chat_id': turn['chat_id'],
-                    'note': 'The report will arrive in this chat. Do not poll the session.',
+                    'note': pick_text(
+                        '报告会自动发回到本对话，不要轮询该会话。',
+                        '報告會自動回傳到本對話，不要輪詢該工作階段。',
+                        'The report will arrive in this chat. Do not poll the session.',
+                        language=resolve_tool_language(extra_params={'__user__': user}),
+                    ),
                 },
                 ensure_ascii=False,
             )
@@ -1272,14 +1344,24 @@ async def communicate(  # noqa: C901 - validation, new/continue and background o
             run_id=f'agent-v2-{uuid4().hex}',
         )
         result = await child_task
-        return _format_result(result)
+        return _format_result(result, language=resolve_tool_language(extra_params={'__user__': user}))
     except asyncio.CancelledError:
         if asyncio.current_task() and asyncio.current_task().cancelling():
             raise
-        return 'Error: subagent session was cancelled.'
+        return pick_text(
+            '错误：子代理会话已取消。',
+            '錯誤：子代理工作階段已取消。',
+            'Error: subagent session was cancelled.',
+            language=resolve_tool_language(extra_params={'__user__': user}),
+        )
     except Exception as exc:
         await _update_session_status(turn['session_id'], 'error')
-        return f'Error: subagent execution failed: {exc}'
+        return pick_text(
+            f'错误：子代理执行失败：{exc}',
+            f'錯誤：子代理執行失敗：{exc}',
+            f'Error: subagent execution failed: {exc}',
+            language=resolve_tool_language(extra_params={'__user__': user}),
+        )
 
 
 async def get_source_shared_chat_query(user_id: str, source_folder_ids: list[str], db=None):

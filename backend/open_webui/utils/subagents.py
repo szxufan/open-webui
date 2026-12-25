@@ -22,6 +22,7 @@ from open_webui.models.config import Config
 from open_webui.models.auths import Auths
 from open_webui.models.users import UserModel, Users
 from open_webui.runs import create_run, has_active_runs, list_run_ids_by_item_id
+from open_webui.tools.builtin_i18n import resolve_tool_language
 from open_webui.utils.auth import create_token, is_verified_user
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.json_codec import JSONCodec
@@ -32,6 +33,7 @@ from open_webui.utils.misc import (
     is_raster_image_content_type,
 )
 from open_webui.utils.models import get_filtered_models
+from open_webui.utils.prompt_i18n import get_default_template, pick_text
 from open_webui.utils.session_records import has_pending_tool_approval
 from open_webui.utils.tool_calling import strip_tool_approval_prompt
 from open_webui.utils.tool_search import strip_deferred_tools_manifest
@@ -864,10 +866,12 @@ async def delegate(
     mode = 'background' if background else 'foreground'
     try:
         user = UserModel(**user_data)
+        sub_lang = resolve_tool_language(extra_params={'__user__': user})
         chat_id = str(uuid4())
         user_message_id = str(uuid4())
         assistant_message_id = str(uuid4())
-        prompt = f'{task}\n\n## Context\n{context}' if context else task
+        context_heading = pick_text('## 上下文', '## 上下文', '## Context', language=sub_lang)
+        prompt = f'{task}\n\n{context_heading}\n{context}' if context else task
         prompt_files = delegated_files
         chat_context = copy.deepcopy(run.get('chat_context') or {})
         # A sub-agent may run another model, so of the parent's params it keeps only these.
@@ -876,11 +880,22 @@ async def delegate(
             for key, value in (chat_context.get('params') or {}).items()
             if key in ('system', 'tool_approval_mode')
         }
-        system_messages = add_or_update_system_message(
-            f'{str(config.get("subagents.system_prompt") or "").strip() or DEFAULT_SUBAGENT_SYSTEM_PROMPT}\n\n'
+        custom_sub_prompt = str(config.get('subagents.system_prompt') or '').strip()
+        sub_prompt = get_default_template(
+            'subagent_v1_system', DEFAULT_SUBAGENT_SYSTEM_PROMPT, custom_sub_prompt, language=sub_lang
+        )
+        lead_hint = pick_text(
+            f'主代理所在的对话 ID 是 {parent_chat_id}。主代理会收到你的最终回复，因此请把所有结论都放在最终回复里。'
+            f'只有遇到阻塞时才给它发消息。如果之后有消息唤醒你，主代理不会收到你的回复；此时请用 send_message 回复。',
+            f'主代理所在的對話 ID 是 {parent_chat_id}。主代理會收到你的最終回覆，因此請把所有結論都放在最終回覆裡。'
+            f'只有遇到阻塞時才給它發訊息。如果之後有訊息喚醒你，主代理不會收到你的回覆；此時請用 send_message 回覆。',
             f'The lead agent is chat {parent_chat_id}. The lead gets your final reply, so put all findings there. '
             'Message it only if you are blocked. If a message wakes you later, the lead does not get your reply; '
             'answer with send_message.',
+            language=sub_lang,
+        )
+        system_messages = add_or_update_system_message(
+            f'{sub_prompt}\n\n{lead_hint}',
             [] if parent_chat_id.startswith('channel:') else [*chat_context.get('messages', [])],
             append=True,
         )
@@ -1085,13 +1100,20 @@ async def delegate(
             result = {'status': 'error', 'summary': '', 'error': str(exc)}
 
         duration = f'{time.time() - started_at:.1f}s'
+        # Structural lines below ([ASYNC SUBAGENT COMPLETE ...], Title/Original task/Subagent chat/Status)
+        # and --- RESULT --- are parsed by the frontend SubagentResultRow card and stay English.
+        rep_lang = resolve_tool_language(extra_params={'__user__': user})
+        finished_instruction = pick_text(
+            '你之前派出的一个后台子代理已完成。如果还有其他子代理在运行，请用一行简短回复；否则请综合所有报告完整作答。',
+            '你之前派出的後台子代理已完成。如果還有其他子代理在執行，請用一行簡短回覆；否則請綜合所有報告完整作答。',
+            'A background subagent you dispatched earlier has finished. '
+            'If other subagents are still running, reply with one line. '
+            'Otherwise answer in full using every report.',
+            language=rep_lang,
+        )
         lines = [
             f'[ASYNC SUBAGENT COMPLETE - {delegation_id}]',
-            (
-                'A background subagent you dispatched earlier has finished. '
-                'If other subagents are still running, reply with one line. '
-                'Otherwise answer in full using every report.'
-            ),
+            finished_instruction,
             '',
             f'Title: {title}',
             f'Original task: {task}',
@@ -1105,17 +1127,39 @@ async def delegate(
                 '--- RESULT ---',
             ]
         )
+        partial_label = pick_text('部分输出：', '部分輸出：', 'Partial output:', language=rep_lang)
         if result.get('status') == 'completed':
-            lines.append(result.get('summary') or 'Subagent completed without a final summary.')
+            lines.append(
+                result.get('summary')
+                or pick_text(
+                    '子代理已完成，但未提供最终总结。',
+                    '子代理已完成，但未提供最終總結。',
+                    'Subagent completed without a final summary.',
+                    language=rep_lang,
+                )
+            )
         elif result.get('status') == 'interrupted':
-            lines.append('The subagent was interrupted before completing.')
+            lines.append(
+                pick_text(
+                    '子代理在完成前被中断。',
+                    '子代理在完成前被中斷。',
+                    'The subagent was interrupted before completing.',
+                    language=rep_lang,
+                )
+            )
             if result.get('summary'):
-                lines.extend(['Partial output:', result['summary']])
+                lines.extend([partial_label, result['summary']])
         else:
             detail = f' {result.get("error")}' if result.get('error') else ''
-            lines.append(f'The subagent did not complete successfully.{detail}')
+            fail_line = pick_text(
+                '子代理未能成功完成。',
+                '子代理未能成功完成。',
+                'The subagent did not complete successfully.',
+                language=rep_lang,
+            )
+            lines.append(f'{fail_line}{detail}')
             if result.get('summary'):
-                lines.extend(['Partial output:', result['summary']])
+                lines.extend([partial_label, result['summary']])
 
         await insert_internal_message(
             request,

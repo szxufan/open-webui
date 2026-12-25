@@ -23,6 +23,7 @@ from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.models import add_tether_model
 from open_webui.utils.payload import apply_params_to_form_data
+from open_webui.utils.prompt_i18n import get_default_template
 from open_webui.utils.task import (
     autocomplete_generation_template,
     emoji_generation_template,
@@ -187,10 +188,9 @@ async def generate_title(request: Request, form_data: dict, user=Depends(get_ver
     log.debug('generating chat title using model %s for user %s ', system_model_id, user.email)
 
     title_template = await Config.get('system_model.title.prompt_template')
-    if title_template != '':
-        template = title_template
-    else:
-        template = DEFAULT_TITLE_GENERATION_PROMPT_TEMPLATE
+    template = get_default_template(
+        'title', DEFAULT_TITLE_GENERATION_PROMPT_TEMPLATE, title_template, user=user
+    )
 
     content = await title_generation_template(template, form_data['messages'], user)
     system_model_params = system_model_params or {
@@ -249,10 +249,9 @@ async def generate_follow_ups(request: Request, form_data: dict, user=Depends(ge
     log.debug('generating chat title using model %s for user %s ', system_model_id, user.email)
 
     follow_up_template = await Config.get('system_model.follow_up.prompt_template')
-    if follow_up_template != '':
-        template = follow_up_template
-    else:
-        template = DEFAULT_FOLLOW_UP_GENERATION_PROMPT_TEMPLATE
+    template = get_default_template(
+        'follow_up', DEFAULT_FOLLOW_UP_GENERATION_PROMPT_TEMPLATE, follow_up_template, user=user
+    )
 
     content = await follow_up_generation_template(
         template, form_data['messages'], user, use_default=follow_up_template == ''
@@ -310,10 +309,9 @@ async def generate_chat_tags(request: Request, form_data: dict, user=Depends(get
     log.debug('generating chat tags using model %s for user %s ', system_model_id, user.email)
 
     tags_template = await Config.get('system_model.tags.prompt_template')
-    if tags_template != '':
-        template = tags_template
-    else:
-        template = DEFAULT_TAGS_GENERATION_PROMPT_TEMPLATE
+    template = get_default_template(
+        'tags', DEFAULT_TAGS_GENERATION_PROMPT_TEMPLATE, tags_template, user=user
+    )
 
     content = await tags_generation_template(template, form_data['messages'], user)
 
@@ -363,10 +361,9 @@ async def generate_image_prompt(request: Request, form_data: dict, user=Depends(
     log.debug('generating image prompt using model %s for user %s ', system_model_id, user.email)
 
     image_prompt_template = await Config.get('system_model.image.prompt_template')
-    if image_prompt_template != '':
-        template = image_prompt_template
-    else:
-        template = DEFAULT_IMAGE_PROMPT_GENERATION_PROMPT_TEMPLATE
+    template = get_default_template(
+        'image', DEFAULT_IMAGE_PROMPT_GENERATION_PROMPT_TEMPLATE, image_prompt_template, user=user
+    )
 
     content = await image_prompt_generation_template(template, form_data['messages'], user)
 
@@ -434,10 +431,9 @@ async def generate_queries(request: Request, form_data: dict, user=Depends(get_v
     log.debug('generating %s queries using model %s for user %s', type, system_model_id, user.email)
 
     query_template = await Config.get('system_model.query.prompt_template')
-    if query_template.strip() != '':
-        template = query_template
-    else:
-        template = DEFAULT_QUERY_GENERATION_PROMPT_TEMPLATE
+    template = get_default_template(
+        'query', DEFAULT_QUERY_GENERATION_PROMPT_TEMPLATE, query_template, user=user
+    )
 
     content = await query_generation_template(template, form_data['messages'], user)
 
@@ -506,10 +502,9 @@ async def generate_autocompletion(request: Request, form_data: dict, user=Depend
     log.debug('generating autocompletion using model %s for user %s', system_model_id, user.email)
 
     autocomplete_template = await Config.get('system_model.autocomplete.prompt_template')
-    if autocomplete_template.strip() != '':
-        template = autocomplete_template
-    else:
-        template = DEFAULT_AUTOCOMPLETE_GENERATION_PROMPT_TEMPLATE
+    template = get_default_template(
+        'autocomplete', DEFAULT_AUTOCOMPLETE_GENERATION_PROMPT_TEMPLATE, autocomplete_template, user=user
+    )
 
     content = await autocomplete_generation_template(template, prompt, messages, type, user)
 
@@ -558,7 +553,7 @@ async def generate_emoji(request: Request, form_data: dict, user=Depends(get_ver
 
     log.debug('generating emoji using model %s for user %s ', system_model_id, user.email)
 
-    template = DEFAULT_EMOJI_GENERATION_PROMPT_TEMPLATE
+    template = get_default_template('emoji', DEFAULT_EMOJI_GENERATION_PROMPT_TEMPLATE, None, user=user)
 
     content = await emoji_generation_template(template, form_data['prompt'], user)
 
@@ -603,7 +598,7 @@ async def generate_moa_response(request: Request, form_data: dict, user=Depends(
             detail=ERROR_MESSAGES.MODEL_NOT_FOUND(),
         )
 
-    template = DEFAULT_MOA_GENERATION_PROMPT_TEMPLATE
+    template = get_default_template('moa', DEFAULT_MOA_GENERATION_PROMPT_TEMPLATE, None, user=user)
 
     content = moa_response_generation_template(
         template,

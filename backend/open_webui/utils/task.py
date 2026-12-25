@@ -274,9 +274,10 @@ def replace_messages_variable(
 
 # Let the context given here not distort the question,
 # but illuminate it, so that the answer serves the one who asked.
-async def rag_template(template: str, context: str, query: str):
-    if template.strip() == '':
-        template = DEFAULT_RETRIEVAL_PROMPT_TEMPLATE
+async def rag_template(template: str, context: str, query: str, language: str | None = None):
+    from open_webui.utils.prompt_i18n import get_default_template
+
+    template = get_default_template('rag', DEFAULT_RETRIEVAL_PROMPT_TEMPLATE, template, language=language)
 
     template = await prompt_template(template)
 

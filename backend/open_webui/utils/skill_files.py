@@ -221,12 +221,15 @@ async def skill_overview(content: str, files: list, field: str = 'files', tools_
     }
 
 
-def format_skill_content(page: dict, skill_id: str, tools_enabled: bool) -> str:
+def format_skill_content(page: dict, skill_id: str, tools_enabled: bool, language: str | None = None) -> str:
+    from open_webui.utils.prompt_i18n import pick_text, translate_snippet
+
     content = page['content']
     if page['next_offset'] is not None:
-        content += '\nSkill instructions truncated.'
+        content += '\n' + translate_snippet('Skill instructions truncated.', language=language)
         if tools_enabled:
-            content += f'\nSkill ID: {json.dumps(skill_id)}.'
+            skill_label = pick_text('技能 ID', '技能 ID', 'Skill ID', language=language)
+            content += f'\n{skill_label}: {json.dumps(skill_id)}.'
             content += f'\nnext_offset: {page["next_offset"]}'
     return content
 

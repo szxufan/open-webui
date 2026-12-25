@@ -80,6 +80,7 @@ from open_webui.socket.main import (
     get_event_emitter,
 )
 from open_webui.runs import append_response_stream, clear_response_stream, save_response_stream
+from open_webui.tools.builtin_i18n import resolve_tool_language
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.files import get_owner_accessible_folder_files
 from open_webui.utils.access_control.folders import has_folder_access
@@ -152,6 +153,12 @@ from open_webui.utils.models import check_model_access
 from open_webui.utils.oauth import get_system_oauth_token
 from open_webui.utils.payload import apply_params_to_form_data, apply_system_prompt_to_body
 from open_webui.utils.plugin import load_function_module_by_id
+from open_webui.utils.prompt_i18n import (
+    conversation_summary_header,
+    get_default_template,
+    pick_text,
+    translate_snippet,
+)
 from open_webui.utils.response import (
     convert_responses_stream_to_chat_completions,
     get_response_delta_key,
@@ -842,6 +849,7 @@ async def apply_source_context_to_messages(
     source_ids: dict,
     user_message: str,
     include_content: bool = True,
+    language: str | None = None,
 ) -> list:
     """
     Build source context from citation sources and apply to messages.
@@ -867,13 +875,13 @@ async def apply_source_context_to_messages(
 
     if RETRIEVAL_SYSTEM_CONTEXT:
         return add_or_update_system_message(
-            await rag_template(await Config.get('rag.template'), context, user_message),
+            await rag_template(await Config.get('rag.template'), context, user_message, language=language),
             messages,
             append=True,
         )
     else:
         return add_or_update_user_message(
-            await rag_template(await Config.get('rag.template'), context, user_message),
+            await rag_template(await Config.get('rag.template'), context, user_message, language=language),
             messages,
             append=False,
         )
@@ -911,7 +919,9 @@ def mark_tool_result(content: str, sources: list, source_ids: dict, paragraph_si
     return JSONCodec.dumps(data, ensure_ascii=False)
 
 
-async def tool_result_with_citations(name, params, result, tool, model, source_ids, user_message, event_emitter) -> str:
+async def tool_result_with_citations(
+    name, params, result, tool, model, source_ids, user_message, event_emitter, language: str | None = None
+) -> str:
     content = tool_result_content(result)
     capabilities = model.get('info', {}).get('meta', {}).get('capabilities') or {}
     if not capabilities.get('citations', True) or name not in CITATION_TOOL_NAMES or not result:
@@ -934,7 +944,9 @@ async def tool_result_with_citations(name, params, result, tool, model, source_i
             for source in sources:
                 await event_emitter({'type': 'source', 'data': source})
         if context:
-            citation_context = await rag_template(await Config.get('rag.template'), context, user_message or '')
+            citation_context = await rag_template(
+                await Config.get('rag.template'), context, user_message or '', language=language
+            )
             # Save markers with this result so later requests replay the same prefix.
             content = f'{content}\n\n{citation_context}'
     return content
@@ -1342,10 +1354,12 @@ async def chat_completion_tools_handler(
     tools_specs = JSONCodec.dumps(specs, ensure_ascii=False)
 
     tools_prompt_template = task_config.get('system_model.tools.prompt_template')
-    if tools_prompt_template != '':
-        template = tools_prompt_template
-    else:
-        template = DEFAULT_TOOLS_FUNCTION_CALLING_PROMPT_TEMPLATE
+    template = get_default_template(
+        'tools_function_calling',
+        DEFAULT_TOOLS_FUNCTION_CALLING_PROMPT_TEMPLATE,
+        tools_prompt_template,
+        language=resolve_tool_language(extra_params, metadata),
+    )
 
     tools_function_calling_prompt = tools_function_calling_generation_template(template, tools_specs)
     payload = get_tools_function_calling_payload(body['messages'], system_model_id, tools_function_calling_prompt)
@@ -1846,7 +1860,16 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
                 }
             )
 
-            system_message_content = f'<context>Image generation was attempted but failed. The system is currently unable to generate the image. Tell the user that the following error occurred: {error_message}</context>'
+            failed_prefix = pick_text(
+                '<context>已尝试生成图像但失败了。系统当前无法生成图像。请告诉用户出现了以下错误：',
+                '<context>已嘗試產生圖像但失敗了。系統目前無法產生圖像。請告訴使用者出現了以下錯誤：',
+                (
+                    '<context>Image generation was attempted but failed. The system is currently unable '
+                    'to generate the image. Tell the user that the following error occurred: '
+                ),
+                language=resolve_tool_language(extra_params, metadata),
+            )
+            system_message_content = f'{failed_prefix}{error_message}</context>'
 
     elif not await Config.get('image_generation.enable'):
         await __event_emitter__(
@@ -1958,7 +1981,16 @@ async def chat_image_generation_handler(request: Request, form_data: dict, extra
                 }
             )
 
-            system_message_content = f'<context>Image generation was attempted but failed because of an error. The system is currently unable to generate the image. Tell the user that the following error occurred: {error_message}</context>'
+            failed_prefix = pick_text(
+                '<context>已尝试生成图像但失败了。系统当前无法生成图像。请告诉用户出现了以下错误：',
+                '<context>已嘗試產生圖像但失敗了。系統目前無法產生圖像。請告訴使用者出現了以下錯誤：',
+                (
+                    '<context>Image generation was attempted but failed because of an error. The system is '
+                    'currently unable to generate the image. Tell the user that the following error occurred: '
+                ),
+                language=resolve_tool_language(extra_params, metadata),
+            )
+            system_message_content = f'{failed_prefix}{error_message}</context>'
 
     if system_message_content:
         form_data['messages'] = add_or_update_system_message(system_message_content, form_data['messages'])
@@ -2691,8 +2723,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             pass
 
     if context_summary and compaction_messages is None:
+        summary_prefix = conversation_summary_header(
+            language=resolve_tool_language(metadata=metadata, extra_params={'__user__': user})
+        )
         form_data['messages'] = add_or_update_system_message(
-            f'[CONVERSATION SUMMARY]\n{context_summary}', form_data['messages'], append=True
+            f'{summary_prefix}{context_summary}', form_data['messages'], append=True
         )
 
     form_data = await convert_url_images_to_base64(form_data, user=user)
@@ -2757,7 +2792,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             from open_webui.utils.subagent_v2 import ensure_identity_system_prompt
 
             form_data['messages'] = ensure_identity_system_prompt(
-                form_data['messages'], agent_v2_meta
+                form_data['messages'], agent_v2_meta, language=resolve_tool_language(extra_params, metadata)
             )
 
     if folder and folder.data:
@@ -2841,9 +2876,13 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if features:
         if 'voice' in features and features['voice']:
             if await Config.get('system_model.voice.prompt.enable'):
-                template = await Config.get('system_model.voice.prompt_template')
-                if not template:
-                    template = DEFAULT_VOICE_MODE_PROMPT_TEMPLATE
+                voice_prompt_template = await Config.get('system_model.voice.prompt_template')
+                template = get_default_template(
+                    'voice_mode',
+                    DEFAULT_VOICE_MODE_PROMPT_TEMPLATE,
+                    voice_prompt_template,
+                    language=resolve_tool_language(extra_params, metadata),
+                )
 
                 form_data['messages'] = add_or_update_system_message(
                     template,
@@ -2853,7 +2892,14 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if not use_builtin_tools and features.get('memory'):
             memory_policy = memory_policy or await resolve_memory_policy(user, metadata)
             if await memory_context_enabled(user, features, memory_policy):
-                form_data = await add_memory_context(request, form_data, user, model, policy=memory_policy)
+                form_data = await add_memory_context(
+                    request,
+                    form_data,
+                    user,
+                    model,
+                    policy=memory_policy,
+                    language=resolve_tool_language(extra_params, metadata),
+                )
 
         if 'web_search' in features and features['web_search'] and await Config.get('web.search.enable'):
             # features is client-supplied; re-check the permission the native FC path enforces.
@@ -2882,13 +2928,18 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
             # Skip XML-tag prompt injection when native FC is enabled —
             # execute_code will be injected as a builtin tool instead
+            tool_lang = resolve_tool_language(extra_params, metadata)
             if metadata.get('params', {}).get('function_calling') == 'legacy':
                 ci_prompt_template = await Config.get('code_interpreter.prompt_template')
-                prompt = ci_prompt_template if ci_prompt_template != '' else DEFAULT_CODE_INTERPRETER_PROMPT
+                prompt = get_default_template(
+                    'code_interpreter', DEFAULT_CODE_INTERPRETER_PROMPT, ci_prompt_template, language=tool_lang
+                )
 
                 # Append filesystem awareness only for pyodide engine
                 if engine != 'jupyter':
-                    prompt += CODE_INTERPRETER_PYODIDE_PROMPT
+                    prompt += get_default_template(
+                        'code_interpreter_pyodide', CODE_INTERPRETER_PYODIDE_PROMPT, None, language=tool_lang
+                    )
 
                 form_data['messages'] = add_or_update_user_message(
                     prompt,
@@ -2898,7 +2949,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 # Put dynamic Pyodide filesystem context in the system prompt to preserve prefix caching.
                 if engine != 'jupyter':
                     form_data['messages'] = add_or_update_system_message(
-                        CODE_INTERPRETER_PYODIDE_PROMPT,
+                        get_default_template(
+                            'code_interpreter_pyodide', CODE_INTERPRETER_PYODIDE_PROMPT, None, language=tool_lang
+                        ),
                         form_data['messages'],
                         append=True,
                     )
@@ -3021,17 +3074,25 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     [f['path'] for f in snapshot['data']['files'] if f['path'] != 'SKILL.md'],
                     tools_enabled=skill_tools_enabled,
                 )
-                root_content = format_skill_content(overview, skill.id, skill_tools_enabled)
+                skill_lang = resolve_tool_language(extra_params, metadata)
+                root_content = format_skill_content(overview, skill.id, skill_tools_enabled, language=skill_lang)
                 resources = '\n'.join(overview['files'])
+                files_label = pick_text('\n辅助文件：\n', '\n輔助檔案：\n', '\nSupporting files:\n', language=skill_lang)
+                disabled_hint = pick_text(
+                    '\n辅助文件需要模型开启技能工具支持才能读取。',
+                    '\n輔助檔案需要模型開啟技能工具支援才能讀取。',
+                    '\nSupporting files require a model with skill tools enabled.',
+                    language=skill_lang,
+                )
                 resource_hint = (
-                    f'\nSupporting files:\n{resources}'
+                    f'{files_label}{resources}'
                     if skill_tools_enabled and resources
-                    else '\nSupporting files require a model with skill tools enabled.'
+                    else disabled_hint
                     if resources
                     else ''
                 )
                 if overview.get('notice'):
-                    resource_hint += '\n' + overview['notice']
+                    resource_hint += '\n' + translate_snippet(overview['notice'], language=skill_lang)
                 form_data['messages'] = add_or_update_system_message(
                     f'<skill id="{skill.id}" name="{skill.name}">\n{root_content}{resource_hint}\n</skill>',
                     form_data['messages'],
@@ -3416,6 +3477,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             sources,
             metadata.setdefault('citation_source_ids', {}),
             prompt,
+            language=resolve_tool_language(extra_params, metadata),
         )
 
     # If there are citations, add them to the data_items
@@ -3475,8 +3537,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if compaction_messages is not None:
         summary_form_data = {**form_data}
         if context_summary:
+            summary_prefix = conversation_summary_header(language=resolve_tool_language(extra_params, metadata))
             summary_form_data['messages'] = add_or_update_system_message(
-                f'[CONVERSATION SUMMARY]\n{context_summary}',
+                f'{summary_prefix}{context_summary}',
                 [dict(message) for message in form_data['messages']],
                 append=True,
             )
@@ -3501,7 +3564,10 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             log.exception('Context compaction failed; continuing with full chat history')
 
         if context_summary:
-            summary_content = f'[CONVERSATION SUMMARY]\n{context_summary}'
+            summary_header = conversation_summary_header(
+                language=resolve_tool_language(extra_params, metadata)
+            )
+            summary_content = f'{summary_header}{context_summary}'
             form_data['messages'] = add_or_update_system_message(summary_content, form_data['messages'], append=True)
 
     metadata['context_summary'] = context_summary
@@ -3514,7 +3580,16 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         if memory_policy is not None:
             form_data['messages'] = prune_recall_results(form_data['messages'], memory_policy)
         if not metadata.get('assistant_message_id') and await memory_context_enabled(user, features, memory_policy):
-            initial_output.extend(await preload_memory(request, form_data['messages'], user, model, memory_policy))
+            initial_output.extend(
+                await preload_memory(
+                    request,
+                    form_data['messages'],
+                    user,
+                    model,
+                    memory_policy,
+                    language=resolve_tool_language(extra_params, metadata),
+                )
+            )
     for name, manifest in manifests.items():
         if get_last_tool_result(form_data['messages'], name) != manifest:
             initial_output.extend(hidden_tool_result(name, manifest))
@@ -3546,14 +3621,16 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     return form_data, metadata, events, False
 
 
-async def preload_memory(request, messages: list[dict], user, model: dict, policy=None) -> list[dict]:
+async def preload_memory(
+    request, messages: list[dict], user, model: dict, policy=None, language: str | None = None
+) -> list[dict]:
     """Keep automatic recall in ordinary tool history so later turns replay it unchanged.
 
     Memories whose line is still in an earlier recall are left out, so each is sent again only once
     it changes, was cut off by the character limit, or its earlier copy was compacted away.
     """
     sent = ''.join(f'{result}\n' for result in get_tool_results(messages, 'recall_memories'))
-    result = await recall_memories(request, messages, user, model, sent=sent, policy=policy)
+    result = await recall_memories(request, messages, user, model, sent=sent, policy=policy, language=language)
     return hidden_tool_result('recall_memories', result) if result else []
 
 
@@ -3871,6 +3948,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
                 citation_source_ids,
                 get_last_user_message(form_data['messages']),
                 event_emitter,
+                language=resolve_tool_language(metadata=metadata),
             )
             output_parts = [{'type': 'input_text', 'text': content}]
             item['status'] = 'failed' if _is_tool_result_error(content) else 'completed'
@@ -6692,6 +6770,7 @@ async def streaming_chat_response_handler(response, ctx):
                                     citation_source_ids,
                                     user_message,
                                     event_emitter,
+                                    language=resolve_tool_language(metadata=metadata),
                                 ),
                                 **({'files': tool_result_files} if tool_result_files else {}),
                                 **({'embeds': tool_result_embeds} if tool_result_embeds else {}),
@@ -6820,9 +6899,15 @@ async def streaming_chat_response_handler(response, ctx):
                                     None,
                                 )
                                 if context_summary:
+                                    summary_lang = resolve_tool_language(metadata)
                                     request_messages.insert(
                                         1 if request_messages and request_messages[0].get('role') == 'system' else 0,
-                                        {'role': 'system', 'content': f'[CONVERSATION SUMMARY]\n{context_summary}'},
+                                        {
+                                            'role': 'system',
+                                            'content': (
+                                                f'{conversation_summary_header(language=summary_lang)}{context_summary}'
+                                            ),
+                                        },
                                     )
                                 return request_messages
 

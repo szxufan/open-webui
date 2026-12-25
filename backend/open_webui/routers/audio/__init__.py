@@ -819,8 +819,13 @@ async def speech(request: Request, user=Depends(get_verified_user)):
         if not valid:
             raise HTTPException(400, 'OpenAI Realtime requires an HTTP(S) API base URL without credentials or a query.')
         payload = {'input': text, 'model': model.strip(), 'voice': voice.strip(), 'api_base_url': base_url}
-        payload['instructions'] = (
-            await Config.get('audio.tts.realtime.prompt_template') or DEFAULT_REALTIME_TTS_PROMPT_TEMPLATE
+        from open_webui.utils.prompt_i18n import get_default_template
+
+        payload['instructions'] = get_default_template(
+            'realtime_tts',
+            DEFAULT_REALTIME_TTS_PROMPT_TEMPLATE,
+            await Config.get('audio.tts.realtime.prompt_template'),
+            user=user,
         )
         name = hashlib.sha256(JSONCodec.dumps({'engine': engine, **payload}).encode('utf-8')).hexdigest()
     else:

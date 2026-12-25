@@ -20,6 +20,7 @@ from open_webui.utils.headers import get_microsoft_entra_id_access_token, includ
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.machines import machine_id_of
 from open_webui.utils.models import check_model_access, get_all_models
+from open_webui.utils.prompt_i18n import get_default_template, pick_text
 from open_webui.utils.session_pool import get_session
 from open_webui.utils.sessions import socket_token
 from open_webui.utils.voice_avatar import avatar_animation_tools
@@ -483,8 +484,25 @@ async def realtime_call(ws: WebSocket):
                         'type': 'realtime',
                         'output_modalities': ['audio'],
                         'instructions': (
-                            (config.get('audio.realtime.prompt_template') or DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE)
-                            + (AVATAR_CALL_INSTRUCTIONS if protocol.animation_tools else '')
+                            get_default_template(
+                                'realtime_call',
+                                DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE,
+                                config.get('audio.realtime.prompt_template'),
+                                user=user,
+                            )
+                            + (
+                                pick_text(
+                                    '\n你的头像是你在这通通话中的可见形象。直接对已配置的手势使用 play_animation，不要委派给对话模型。'
+                                    '把动作当作你自己的行为，自然地交谈，不要口述实现细节；确认回应要以工具实际返回的结果为准。\n',
+                                    '\n你的頭像是你在本通話中的可見形象。直接對已配置的手勢使用 play_animation，不要委派給對話模型。'
+                                    '把動作當作你自己的行為，自然地交談，不要口述實作細節；確認回應要以工具實際回傳的結果為準。\n',
+                                    AVATAR_CALL_INSTRUCTIONS,
+                                    language=None,
+                                    user=user,
+                                )
+                                if protocol.animation_tools
+                                else ''
+                            )
                         ),
                         'audio': {
                             'input': {

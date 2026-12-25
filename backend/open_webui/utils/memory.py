@@ -12,6 +12,7 @@ from open_webui.models.chats import Chat, Chats
 from open_webui.models.config import Config
 from open_webui.models.folders import FolderModel, Folders
 from open_webui.models.memories import Memories, MemoryModel
+from open_webui.tools.builtin_i18n import normalize_tool_language, resolve_tool_language
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.folders import has_folder_access, has_folder_write_access
 from open_webui.utils.chat_id import is_saved_chat_id
@@ -768,16 +769,31 @@ def _add_vector_results(results, memories_by_id, sections, section_sources, seen
         section_sources.setdefault(key, set()).add(sources[memory_id])
 
 
-def _render_recall(policy: MemoryPolicy, sections: dict, sent: str) -> list[tuple[str, str, list[str]]]:
+def _render_recall(
+    policy: MemoryPolicy, sections: dict, sent: str, language: str | None = None
+) -> list[tuple[str, str, list[str]]]:
     """The non-sent section labels as ``(source_key, title, labels)`` triples, in display order."""
     folder_names = {folder.id: folder.name for folder, _ in policy.folders}
-    titles = {'account': 'User Memory', 'chat': 'Chat Memory', 'context': 'Relevant Context'}
+    locale = normalize_tool_language(language)
+    if locale == 'zh-CN':
+        titles = {'account': '用户记忆', 'chat': '对话记忆', 'context': '相关上下文'}
+        fallback_title = '关联记忆路径'
+        folder_prefix = '分组记忆'
+    elif locale == 'zh-TW':
+        titles = {'account': '使用者記憶', 'chat': '對話記憶', 'context': '相關上下文'}
+        fallback_title = '關聯記憶路徑'
+        folder_prefix = '資料夾記憶'
+    else:
+        titles = {'account': 'User Memory', 'chat': 'Chat Memory', 'context': 'Relevant Context'}
+        fallback_title = 'Memory Neighborhood'
+        folder_prefix = 'Folder Memory'
 
     def title(key: str) -> str:
         if key.startswith(FOLDER_TARGET_PREFIX):
             folder_id = key[len(FOLDER_TARGET_PREFIX) :]
-            return f'Folder Memory: {folder_names.get(folder_id, folder_id)}'
-        return titles.get(key, 'Memory Neighborhood')
+            sep = '：' if locale else ': '
+            return f'{folder_prefix}{sep}{folder_names.get(folder_id, folder_id)}'
+        return titles.get(key, fallback_title)
 
     parts = []
     order = [
@@ -812,7 +828,13 @@ def _render_memory_parts(parts: list[tuple[str, list[str]]], limit: int) -> str:
 
 
 async def recall_memories(
-    request, messages: list[dict], user, model: dict | None = None, sent: str = '', policy: MemoryPolicy = None
+    request,
+    messages: list[dict],
+    user,
+    model: dict | None = None,
+    sent: str = '',
+    policy: MemoryPolicy = None,
+    language: str | None = None,
 ) -> str:
     """Recall the chat's enabled sources for the latest turn, leaving out lines already in the earlier recall `sent`."""
     if not model_allows_memory(model) or policy is None:
@@ -857,7 +879,9 @@ async def recall_memories(
     sections, section_sources, seen_ids = _recall_sections(memories, sources, query)
     _add_vector_results(results, memories_by_id, sections, section_sources, seen_ids, visible_ids, sources)
 
-    parts = _render_recall(policy, sections, sent)
+    if language is None:
+        language = resolve_tool_language(extra_params={'__user__': user})
+    parts = _render_recall(policy, sections, sent, language=language)
     if not parts:
         return ''
 
@@ -891,8 +915,12 @@ async def recall_memories(
     return render_memory_context(rendered, used_sources)
 
 
-async def add_memory_context(request, form_data: dict, user, model: dict | None = None, policy: MemoryPolicy = None):
-    context = await recall_memories(request, form_data.get('messages', []), user, model, policy=policy)
+async def add_memory_context(
+    request, form_data: dict, user, model: dict | None = None, policy: MemoryPolicy = None, language: str | None = None
+):
+    context = await recall_memories(
+        request, form_data.get('messages', []), user, model, policy=policy, language=language
+    )
     target = get_last_user_message_item(form_data.get('messages', []))
     if context and target is not None:
         content = target.get('content') or ''
@@ -1059,13 +1087,90 @@ async def _generate_memory_operations(
 ) -> list[dict[str, Any]]:
     from open_webui.utils.chat import generate_chat_completion
 
-    folder_rule = (
-        '\n- Added memories are shared with everyone who can open this folder. '
-        'Do not copy personal details from scope=account memories into them.'
-        if in_folder
-        else ''
-    )
-    review_prompt = f"""Review the completed conversation turn and decide whether long-term memory should change.
+    locale = normalize_tool_language(resolve_tool_language(extra_params={'__user__': user}, metadata=metadata))
+
+    if locale == 'zh-CN':
+        folder_rule = (
+            '\n- 新增的记忆会与所有能打开此分组的人共享。不要把 scope=account 记忆中的个人隐私细节复制进去。'
+            if in_folder
+            else ''
+        )
+        review_prompt = f"""回顾刚完成的这轮对话，判断是否需要修改长期记忆。
+
+记忆类型：
+- user：关于用户的持久事实、偏好或指令。
+- context：其他可能有助于该用户后续对话的持久上下文。
+
+规则：
+- 保存能提升后续对话体验的长期细节。
+- 除非用户明确要求记住，否则不要保存一次性活动、某顿饭、临时情绪、日常例行事务或其他短暂细节。
+- 不要保存秘密、凭据、短暂的任务步骤或没有依据的猜测。
+- 记忆有明确归属路径时使用 path。
+- 没有明确归属位置时 path 留空。
+- 已有记忆需要修改时，优先使用 replace/move/remove，而不是重复 add。
+- 不要编造 type、status、trait、score、importance 或 stability 等字段结构。{folder_rule}
+- 记忆 content 使用与用户对话一致的语言书写。
+- 只返回如下格式的 JSON（字段名和枚举值保持不变）：
+  {{"operations":[
+    {{"action":"add","type":"user|context","path":"...","content":"..."}},
+    {{"action":"replace","id":"...","type":"user|context","path":"...","content":"..."}},
+    {{"action":"move","id":"...","path":"..."}},
+    {{"action":"remove","id":"..."}}
+  ]}}
+- 没有需要记住的内容时返回空的 operations 数组。
+
+现有记忆：
+{existing_text}
+
+对话内容：
+{transcript}
+"""
+        system_content = '你是 Open WebUI 的私有记忆整理助手。只返回有效的 JSON。'
+    elif locale == 'zh-TW':
+        folder_rule = (
+            '\n- 新增的記憶會與所有能開啟此資料夾的人共享。不要把 scope=account 記憶中的個人隱私細節複製進去。'
+            if in_folder
+            else ''
+        )
+        review_prompt = f"""回顧剛完成的這輪對話，判斷是否需要修改長期記憶。
+
+記憶類型：
+- user：關於使用者的持久事實、偏好或指令。
+- context：其他可能有助於該使用者後續對話的持久上下文。
+
+規則：
+- 儲存能提升後續對話體驗的長期細節。
+- 除非使用者明確要求記住，否則不要儲存一次性活動、某頓飯、臨時情緒、日常例行事務或其他短暫細節。
+- 不要儲存秘密、憑證、短暫的任務步驟或沒有依據的猜測。
+- 記憶有明確歸屬路徑時使用 path。
+- 沒有明確歸屬位置時 path 留空。
+- 已有記憶需要修改時，優先使用 replace/move/remove，而不是重複 add。
+- 不要編造 type、status、trait、score、importance 或 stability 等欄位結構。{folder_rule}
+- 記憶 content 使用與使用者對話一致的語言書寫。
+- 只回傳如下格式的 JSON（欄位名稱和列舉值保持不變）：
+  {{"operations":[
+    {{"action":"add","type":"user|context","path":"...","content":"..."}},
+    {{"action":"replace","id":"...","type":"user|context","path":"...","content":"..."}},
+    {{"action":"move","id":"...","path":"..."}},
+    {{"action":"remove","id":"..."}}
+  ]}}
+- 沒有需要記住的內容時回傳空的 operations 陣列。
+
+現有記憶：
+{existing_text}
+
+對話內容：
+{transcript}
+"""
+        system_content = '你是 Open WebUI 的私有記憶整理助手。只回傳有效的 JSON。'
+    else:
+        folder_rule = (
+            '\n- Added memories are shared with everyone who can open this folder. '
+            'Do not copy personal details from scope=account memories into them.'
+            if in_folder
+            else ''
+        )
+        review_prompt = f"""Review the completed conversation turn and decide whether long-term memory should change.
 
 Memory types:
 - user: durable facts, preferences, or instructions about the user.
@@ -1095,6 +1200,10 @@ Existing memories:
 Conversation:
 {transcript}
 """
+        # LICENSE covers this Open WebUI system identifier.
+        # Do not alter, remove, obscure, or replace it except as LICENSE permits:
+        # https://docs.openwebui.com/license.
+        system_content = "You are Open WebUI's private memory reviewer. Return only valid JSON."
 
     response = await generate_chat_completion(
         request,
@@ -1103,10 +1212,7 @@ Conversation:
             'messages': [
                 {
                     'role': 'system',
-                    # LICENSE covers this Open WebUI system identifier.
-                    # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-                    # https://docs.openwebui.com/license.
-                    'content': "You are Open WebUI's private memory reviewer. Return only valid JSON.",
+                    'content': system_content,
                 },
                 {'role': 'user', 'content': review_prompt},
             ],
