@@ -1066,7 +1066,11 @@
 					/>
 				{/key}
 			</section>
-			<div class="flex shrink-0 justify-end py-2" class:px-1={admin} class:px-3={!admin}>
+			<div
+				class="sticky bottom-0 z-10 flex shrink-0 justify-end bg-base-0 py-2 dark:bg-base-900"
+				class:px-1={admin}
+				class:px-3={!admin}
+			>
 				<button
 					type="button"
 					class="flex h-7 items-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0"
@@ -2014,7 +2018,7 @@
 		</div>
 		{#if !readOnly && !historical && (!edit || model)}
 			<div
-				class="flex shrink-0 items-center justify-end gap-2 py-2"
+				class="sticky bottom-0 z-10 flex shrink-0 items-center justify-end gap-2 bg-base-0 py-2 dark:bg-base-900"
 				class:px-1={admin}
 				class:px-3={!admin}
 			>
